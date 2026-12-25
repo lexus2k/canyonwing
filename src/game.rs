@@ -2,7 +2,7 @@
 //! windows or drawing, so tests can fly a whole level.
 
 use crate::level::{CEILING, Level, hex, levels};
-use crate::map::{Foe, Gift, Map, SHIP, SHIP_SPEED, SIDE, VIEW};
+use crate::map::{Foe, Gift, Map, SHIP, SHIP_SEEN, SHIP_SIZE, SHIP_SPEED, SIDE, VIEW};
 use crate::mesh::Model;
 use crate::render::{Camera, Frame, Instance, Puff};
 use crate::sound::Sfx;
@@ -72,6 +72,8 @@ pub struct Enemy {
     pub hp: f32,
     pub flash: f32,
     home: Vec3,
+    /// Battleships: to which side they fly.
+    side: f32,
     age: f32,
     reload: f32,
     phase: f32,
@@ -247,7 +249,7 @@ impl Game {
         self.player.roll = 0.0;
         self.player.turning = 0.0;
         self.next_foe = self.map.foes.partition_point(|f| -f.1.z < s + 200.0);
-        self.next_ship = self.map.ships.partition_point(|p| -p.z < s + 200.0);
+        self.next_ship = self.map.ships.partition_point(|p| -p.0.z < s + 200.0);
         self.enemies.clear();
         self.seekers.clear();
         self.shots.clear();
@@ -547,7 +549,7 @@ impl Game {
     fn crashed(&self, turn: Quat) -> bool {
         [vec3(0.0, -0.4, -7.5), vec3(0.0, -0.6, 5.0), vec3(-6.2, -0.3, 3.5), vec3(6.2, -0.3, 3.5)].iter().any(|&c| {
             let p = self.player.pos + turn * c;
-            p.y < self.map.surface(p.x, -p.z) + 0.3 || self.map.hits_object(p, 0.4) || self.enemies.iter().any(|(_, e)| e.kind == Foe::Cruiser && e.gap(p) < 0.5)
+            p.y < self.map.surface(p.x, -p.z) + 0.3 || self.map.hits_object(p, 0.4) || self.enemies.iter().any(|(_, e)| e.kind == Foe::Battleship && e.gap(p) < 0.5)
         })
     }
 
@@ -635,7 +637,7 @@ impl Game {
         let phase = self.rng.range(0.0, 6.28);
         // Fighters come from above
         let pos = if kind == Foe::Fighter { at + vec3(0.0, 160.0, 0.0) } else { at };
-        self.enemies.push((self.next_id, Enemy { kind, pos, vel: Vec3::ZERO, hp, flash: 0.0, home: at, age: 0.0, reload: self.rng.range(0.6, 1.0) * self.level.enemy_reload, phase }));
+        self.enemies.push((self.next_id, Enemy { kind, pos, vel: Vec3::ZERO, hp, flash: 0.0, home: at, side: 1.0, age: 0.0, reload: self.rng.range(0.6, 1.0) * self.level.enemy_reload, phase }));
         self.next_id += 1;
     }
 
@@ -649,9 +651,14 @@ impl Game {
             self.next_foe += 1;
             self.spawn(kind, at);
         }
-        while let Some(&at) = self.map.ships.get(self.next_ship).filter(|p| -p.z - self.distance() < 2900.0) {
+        while let Some(&(cross, side)) = self.map.ships.get(self.next_ship).filter(|p| -p.0.z - self.distance() < SHIP_SEEN) {
             self.next_ship += 1;
-            self.spawn(Foe::Cruiser, at);
+            // Is above the route when the player gets there
+            let left = (-cross.z - self.distance()) / self.level.speed;
+            self.spawn(Foe::Battleship, cross - Vec3::X * side * SHIP_SPEED * left);
+            if let Some((_, e)) = self.enemies.last_mut().filter(|e| e.1.kind == Foe::Battleship) {
+                e.side = side;
+            }
         }
 
         let (p, v) = (self.player.pos, self.player.vel);
@@ -684,8 +691,8 @@ impl Game {
                     e.pos += (vec3(x, y, -s) - e.pos) * k + vec3(0.0, 0.0, if flying { v.z * dt * (1.0 - k) } else { -90.0 * dt });
                 }
                 Foe::Turret | Foe::Launcher => {}
-                Foe::Cruiser => {
-                    e.home.z -= SHIP_SPEED * dt;
+                Foe::Battleship => {
+                    e.home.x += e.side * SHIP_SPEED * dt;
                     e.pos = e.home + Vec3::Y * (e.age * 0.4 + e.phase).sin() * 2.5;
                 }
                 Foe::Mine => e.pos.y = e.home.y + (e.age * 1.3 + e.phase).sin() * 5.0,
@@ -698,7 +705,7 @@ impl Game {
             }
             let d = p - e.pos;
             let far = d.length();
-            if e.kind != Foe::Cruiser && far < radius(e.kind) + 4.0 {
+            if e.kind != Foe::Battleship && far < radius(e.kind) + 4.0 {
                 bumps.push(*id);
                 continue;
             }
@@ -710,13 +717,13 @@ impl Game {
                 }
                 continue;
             }
-            let ship = e.kind == Foe::Cruiser;
+            let ship = e.kind == Foe::Battleship;
             if e.kind != Foe::Mine && e.reload <= 0.0 && d.z > 70.0 && far < if ship { 800.0 } else { 620.0 } {
                 e.reload = self.level.enemy_reload * self.rng.range(0.8, 1.3) * if ship { 0.5 } else { 1.0 };
                 let t = far / (190.0 - v.z * 0.6);
                 let miss = self.rng.dir() * far * 0.022;
                 // Ships shoot from guns all along the hull
-                let gun = if ship { e.pos + vec3(12.0 * self.rng.sign(), 12.0, self.rng.range(-45.0, 40.0)) } else { e.pos };
+                let gun = if ship { e.pos + vec3(self.rng.range(-125.0, 125.0), -25.0, 25.0) } else { e.pos };
                 fire.push((gun, (p + v * t + miss - gun) / t));
             }
         }
@@ -738,8 +745,8 @@ impl Game {
             self.damage(35.0);
         }
         self.enemies.retain(|(_, e)| {
-            let long = if e.kind == Foe::Cruiser { SHIP.z } else { 0.0 };
-            e.pos.z < p.z + 40.0 + long && e.pos.z > p.z - 1700.0 - long * 20.0
+            let ship = e.kind == Foe::Battleship;
+            e.pos.z < p.z + if ship { 120.0 } else { 40.0 } && e.pos.z > p.z - if ship { 3400.0 } else { 1700.0 }
         });
     }
 
@@ -759,19 +766,19 @@ impl Game {
             self.kills += 1;
             self.score += [100, 200, 300, 50, 400, 1500][e.kind as usize];
         }
-        if e.kind == Foe::Cruiser {
-            for i in -4..=4 {
-                let at = e.pos + vec3(self.rng.range(-9.0, 9.0), self.rng.range(-5.0, 9.0), i as f32 * 17.0);
-                self.explode(at, 2.2);
+        if e.kind == Foe::Battleship {
+            for i in -5..=5 {
+                let at = e.pos + vec3(i as f32 * 33.0, self.rng.range(-12.0, 12.0), self.rng.range(-20.0, 30.0));
+                self.explode(at, 3.2);
             }
-            for k in 0..40 {
+            for k in 0..60 {
                 let d = self.rng.dir();
                 let color = hex([0x565c78, 0xa8323c, 0x343850][k % 3]);
                 let pos = e.pos + d * SHIP * 0.8;
-                self.shards.push(Shard { pos, vel: d * 40.0 + Vec3::Y * 12.0, turn: Quat::IDENTITY, spin: d * 3.0, life: 4.0, size: self.rng.range(3.0, 9.0), color });
+                self.shards.push(Shard { pos, vel: d * 40.0 + Vec3::Y * 12.0, turn: Quat::IDENTITY, spin: d * 3.0, life: 4.0, size: self.rng.range(4.0, 15.0), color });
             }
             self.white = 0.3;
-            self.message = ("CRUISE SHIP DESTROYED  +1500".into(), 2.6);
+            self.message = ("BATTLESHIP DESTROYED  +1500".into(), 2.6);
             return;
         }
         self.explode(e.pos, if e.kind == Foe::Mine { 1.5 } else { 1.1 });
@@ -954,7 +961,7 @@ impl Game {
         self.phase == Phase::Flying
             && (1..=8).any(|i| {
                 let p = self.player.pos + self.player.vel * i as f32 * 0.14;
-                p.y < self.map.surface(p.x, -p.z) + 4.0 || self.map.hits_object(p, 5.0)
+                p.y < self.map.surface(p.x, -p.z) + 4.0 || self.map.hits_object(p, 5.0) || self.enemies.iter().any(|(_, e)| e.kind == Foe::Battleship && e.gap(p) < 6.0)
             })
     }
 
@@ -996,10 +1003,15 @@ impl Game {
                     let d = p.pos - e.pos;
                     (Model::Launcher, Quat::from_rotation_y(d.x.atan2(d.z)))
                 }
-                Foe::Cruiser => (Model::Cruiser, Quat::from_rotation_z((e.age * 0.3 + e.phase).sin() * 0.02)),
+                Foe::Battleship => (Model::Battleship, Quat::from_rotation_y(-e.side * std::f32::consts::FRAC_PI_2)),
                 Foe::Mine => (Model::Mine, Quat::from_euler(EulerRot::YXZ, e.age, e.age * 0.6, 0.0)),
             };
-            models.push((model, Instance::new(e.pos, q, Vec3::splat(if e.kind == Foe::Drone { 1.35 } else { 1.0 }), one, if e.kind == Foe::Cruiser { e.flash * 0.15 } else { e.flash })));
+            let size = match e.kind {
+                Foe::Drone => 1.35,
+                Foe::Battleship => SHIP_SIZE,
+                _ => 1.0,
+            };
+            models.push((model, Instance::new(e.pos, q, Vec3::splat(size), one, if e.kind == Foe::Battleship { e.flash * 0.15 } else { e.flash })));
         }
         for shot in &self.shots {
             let color = if shot.ours { vec3(0.35, 0.95, 1.0) } else { vec3(1.0, 0.35, 0.12) };
@@ -1072,7 +1084,7 @@ fn radius(k: Foe) -> f32 {
         Foe::Fighter => 5.6,
         Foe::Mine => 3.4,
         Foe::Launcher => 8.0,
-        Foe::Cruiser => SHIP.x,
+        Foe::Battleship => SHIP.z,
     }
 }
 
@@ -1080,7 +1092,18 @@ impl Enemy {
     /// Distance from a point to the body. Launchers stand on the ground, ships are boxes.
     fn gap(&self, p: Vec3) -> f32 {
         match self.kind {
-            Foe::Cruiser => ((p - self.pos).abs() - SHIP).max(Vec3::ZERO).length(),
+            Foe::Battleship => {
+                let d = p - self.pos;
+                // Along the hull from bow to stern: middle and half size of each part
+                let q = vec3(-d.x * self.side, d.y, d.z.abs()) / SHIP_SIZE;
+                const PARTS: [(f32, Vec3); 4] = [
+                    (-118.0, vec3(34.0, 17.0, 27.0)),
+                    (-72.0, vec3(16.0, 11.0, 16.0)),
+                    (0.0, vec3(66.0, 25.0, 52.0)),
+                    (96.0, vec3(35.0, 21.0, 40.0)),
+                ];
+                PARTS.iter().map(|&(at, half)| ((q - Vec3::X * at).abs() - half).max(Vec3::ZERO).length()).fold(f32::MAX, f32::min) * SHIP_SIZE
+            }
             Foe::Launcher => (p.distance(self.pos + Vec3::Y * 7.0) - 8.0).max(0.0),
             k => (p.distance(self.pos) - radius(k)).max(0.0),
         }
@@ -1089,7 +1112,7 @@ impl Enemy {
     /// Whether something that moved from `a` to `b` came closer than `r`.
     fn touched(&self, a: Vec3, b: Vec3, r: f32) -> bool {
         let n = (a.distance(b) / 2.5).ceil().max(1.0) as usize;
-        self.pos.distance_squared(b) < 120.0 * 120.0 && (0..=n).any(|i| self.gap(a.lerp(b, i as f32 / n as f32)) < r)
+        self.pos.distance_squared(b) < 230.0 * 230.0 && (0..=n).any(|i| self.gap(a.lerp(b, i as f32 / n as f32)) < r)
     }
 }
 
@@ -1188,22 +1211,31 @@ mod tests {
     }
 
     #[test]
-    fn a_cruise_ship_takes_many_hits_and_is_solid() {
+    fn a_battleship_takes_many_hits_and_is_solid() {
         let mut g = game(0, 1);
         g.jump(300.0);
-        put(&mut g, Foe::Cruiser, vec3(0.0, 0.0, -700.0));
+        put(&mut g, Foe::Battleship, vec3(0.0, 0.0, -700.0));
         g.enemies[0].1.hp = 40.0;
         g.player.shield = 1e6;
         for _ in 0..90 {
             g.update(1.0 / 60.0, Input { gun: true, speed: -1.0, ..Default::default() });
         }
-        assert!(g.enemies.iter().any(|e| e.1.kind == Foe::Cruiser), "not at once");
+        assert!(g.enemies.iter().any(|e| e.1.kind == Foe::Battleship), "not at once");
         for _ in 0..240 {
             g.update(1.0 / 60.0, Input { gun: true, speed: -1.0, ..Default::default() });
         }
         assert!(g.score >= 1500, "{}", g.score);
 
-        put(&mut g, Foe::Cruiser, vec3(0.0, 0.0, -250.0));
+        // It crosses the route instead of flying along
+        put(&mut g, Foe::Battleship, vec3(0.0, 90.0, -900.0));
+        let ship = |g: &Game| g.enemies.iter().find(|e| e.0 == 999).unwrap().1.pos;
+        let before = ship(&g);
+        (0..60).for_each(|_| g.update(1.0 / 60.0, Input::default()));
+        let way = ship(&g) - before;
+        assert!(way.x > SHIP_SPEED * 0.9 && way.z.abs() < 0.1, "{way}");
+        g.enemies.clear();
+
+        put(&mut g, Foe::Battleship, vec3(0.0, 0.0, -250.0));
         g.enemies.last_mut().unwrap().1.hp = 1e6;
         for _ in 0..180 {
             g.update(1.0 / 60.0, Input::default());
@@ -1282,7 +1314,7 @@ mod tests {
 
     fn put(g: &mut Game, kind: Foe, d: Vec3) {
         let pos = g.player.pos + d;
-        g.enemies.push((999, Enemy { kind, pos, vel: Vec3::ZERO, hp: 2.0, flash: 0.0, home: pos, age: 0.0, reload: 99.0, phase: 0.0 }));
+        g.enemies.push((999, Enemy { kind, pos, vel: Vec3::ZERO, hp: 2.0, flash: 0.0, home: pos, side: 1.0, age: 0.0, reload: 99.0, phase: 0.0 }));
     }
 
     #[test]

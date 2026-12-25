@@ -42,6 +42,9 @@ fn fs_blur(i: Full) -> @location(0) vec4f {
     return vec4f(sum, 1.0);
 }
 
+// Brightness of the whole picture before the brightest parts are bent
+const EXPOSURE: f32 = 0.69;
+
 // Keeps colours pure and only bends the brightest part
 fn tone(v: vec3f) -> vec3f {
     let x = max(v, vec3f(0.0));
@@ -69,7 +72,7 @@ fn fs_final(i: Full) -> @location(0) vec4f {
         v /= 7.0;
     }
     v += textureSampleLevel(b, s, i.uv, 0.0).rgb * 0.55 + textureSampleLevel(c, s, i.uv, 0.0).rgb * 0.5;
-    v = tone(v * 0.92);
+    v = tone(v * EXPOSURE);
     v *= 1.0 - out * 0.42;
     v = mix(v, vec3f(0.9, 0.05, 0.02), clamp(u.step.w * out * 2.4, 0.0, 0.75));
     v = mix(v, vec3f(1.0), u.view.y);

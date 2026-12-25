@@ -1,6 +1,7 @@
 //! All models, built from simple shapes in code. Forward is -z, up is y.
 
 use crate::level::hex;
+use crate::util::Rng;
 use glam::{Affine3A, Mat3, Quat, Vec3, vec2, vec3};
 use std::f32::consts::{PI, TAU};
 
@@ -25,7 +26,7 @@ macro_rules! models {
 }
 models!(
     Tree, TreeFar, Pine, PineFar, Palm, Cactus, Crystal, Rock, Tower, Needle, Twist, Saucer, Pyramid, Dome, Cloud, Fighter, Flame, Raider, Drone, Turret, Mine, Missile,
-    Bolt, Ring, Gate, Shard, Cross, Rocket, Launcher, Cruiser
+    Bolt, Ring, Gate, Shard, Cross, Rocket, Launcher, Battleship
 );
 
 #[derive(Clone, Copy)]
@@ -434,7 +435,7 @@ pub fn build(model: Model) -> Vec<Vertex> {
             b.p = paint(0xff40a0).glow(1.0);
             b.ball(vec3(0.0, 3.2, 0.0), Vec3::splat(0.6), 6, 4, true);
         }
-        Model::Cruiser => cruiser(&mut b),
+        Model::Battleship => battleship(&mut b),
         Model::Mine => {
             b.p = paint(0x4c5468).gloss(0.5);
             b.ball(Vec3::ZERO, Vec3::splat(1.9), 10, 6, false);
@@ -507,42 +508,163 @@ fn circle(c: Vec3, r: f32, n: usize) -> Vec<Vec3> {
         .collect()
 }
 
-/// 160 long, 42 wide, 34 high; see `map::SHIP`.
-fn cruiser(b: &mut Builder) {
-    let hull = paint(0x565c78).gloss(0.4);
-    let dark = paint(0x343850).gloss(0.4);
+/// 300 long, 104 wide, about 70 high, drawn larger by `map::SHIP_SIZE`; `Enemy::gap` in game.rs knows the same parts.
+/// An armoured hull with a head, two flight pods on arms and a block of engines.
+fn battleship(b: &mut Builder) {
+    let plate = paint(0x949db4).gloss(0.35);
+    let hull = paint(0x555d78).gloss(0.35);
+    let dark = paint(0x2a2e40).gloss(0.4);
     let red = paint(0xa8323c).gloss(0.4);
     let hot = paint(0xff5038).glow(1.0);
+    let amber = paint(0xffb050).glow(0.9);
+
+    // Core from bow to stern
     b.p = hull;
-    b.hull(0.0, 8, 0.7, &[(-80.0, 1.5, 1.0, -3.0), (-58.0, 8.0, 5.0, -2.0), (-20.0, 14.0, 8.5, -1.0), (30.0, 17.0, 10.0, 0.0), (62.0, 15.0, 9.0, 0.0), (72.0, 11.0, 7.0, 0.0)], false);
-    b.p = hull.windows();
-    b.hull(0.0, 8, 0.4, &[(-34.0, 8.0, 3.5, 7.0), (10.0, 11.0, 5.0, 9.5), (58.0, 10.0, 4.5, 9.5)], false);
-    // Bridge
-    b.p = dark.windows();
-    b.hull(0.0, 8, 0.5, &[(26.0, 4.0, 2.5, 14.0), (34.0, 6.5, 3.5, 14.5), (52.0, 6.0, 3.0, 14.0)], false);
-    b.p = hot;
-    b.cuboid(vec3(0.0, 15.0, 28.5), vec3(4.6, 0.6, 1.0));
+    b.hull(0.0, 8, 0.55, &[(-150.0, 9.0, 4.0, -2.0), (-140.0, 18.0, 9.0, -1.0), (-100.0, 24.0, 14.0, 0.0), (-88.0, 17.0, 10.0, 0.0)], false);
+    b.hull(0.0, 8, 0.55, &[(-90.0, 13.0, 8.0, 0.0), (-58.0, 15.0, 10.0, 0.0)], false);
+    b.hull(0.0, 8, 0.55, &[(-64.0, 18.0, 12.0, 0.0), (-50.0, 26.0, 18.0, 0.0), (44.0, 28.0, 20.0, 0.0), (62.0, 21.0, 14.0, 0.0)], false);
+    b.hull(0.0, 8, 0.55, &[(58.0, 19.0, 13.0, 0.0), (72.0, 31.0, 19.0, 0.0), (108.0, 31.0, 19.0, 0.0), (120.0, 25.0, 15.0, 0.0)], false);
+
+    // Ribs of armour with dark gaps between them
+    b.p = plate;
+    for i in 0..9 {
+        let z = -52.0 + i as f32 * 11.0;
+        let w = 27.5 + 2.0 * (i as f32 / 8.0);
+        b.hull(0.0, 8, 0.5, &[(z, w - 1.5, w * 0.70 - 1.0, 0.0), (z + 1.5, w + 0.6, w * 0.72, 0.0), (z + 7.0, w + 0.6, w * 0.72, 0.0), (z + 8.0, w - 1.5, w * 0.70 - 1.0, 0.0)], false);
+    }
+    for (z, w, h) in [(-137.0, 19.5, 10.5), (-124.0, 22.0, 12.6), (-111.0, 24.5, 14.4)] {
+        b.hull(0.0, 8, 0.5, &[(z, w, h, 0.0), (z + 9.0, w + 1.2, h + 0.9, 0.0)], false);
+    }
+    for z in [74.0, 86.0, 98.0] {
+        b.hull(0.0, 8, 0.5, &[(z, 32.5, 20.2, 0.0), (z + 8.0, 32.5, 20.2, 0.0)], false);
+    }
+    // Heat glows in some of the gaps
+    b.p = paint(0xff4a28).glow(0.9);
+    for i in [1, 4, 7] {
+        let z = -52.0 + i as f32 * 11.0 + 8.2;
+        b.hull(0.0, 8, 0.5, &[(z, 28.2, 20.0, 0.0), (z + 1.6, 28.2, 20.0, 0.0)], false);
+    }
+    // A cleft bow like two jaws, with the main gun between them
     b.p = dark;
-    b.lathe(vec3(0.0, 14.0, 44.0), 6, &[(0.0, 1.2), (3.0, 0.2)], false);
-    // Keel with a red blade
+    b.hull(0.0, 8, 1.0, &[(-152.0, 3.4, 3.4, -5.0), (-120.0, 4.2, 4.2, -5.0)], false);
+    b.p = paint(0xff3020).glow(1.0);
+    b.hull(0.0, 8, 1.0, &[(-152.6, 2.4, 2.4, -5.0), (-151.8, 2.6, 2.6, -5.0)], false);
+    // Tall fins swept back, above and below
+    b.p = plate;
+    b.blade((vec3(0.0, 18.0, 60.0), vec3(0.0, 18.0, 108.0), 2.6), (vec3(0.0, 42.0, 104.0), vec3(0.0, 42.0, 122.0), 0.8));
+    b.blade((vec3(0.0, -17.0, 66.0), vec3(0.0, -17.0, 106.0), 2.6), (vec3(0.0, -30.0, 96.0), vec3(0.0, -30.0, 114.0), 0.8));
     b.p = red;
-    b.blade((vec3(0.0, -7.0, -30.0), vec3(0.0, -7.0, 40.0), 3.0), (vec3(0.0, -17.0, 5.0), vec3(0.0, -17.0, 30.0), 0.8));
+    b.blade((vec3(0.0, 36.0, 93.0), vec3(0.0, 36.0, 118.5), 1.35), (vec3(0.0, 42.4, 104.6), vec3(0.0, 42.4, 122.4), 0.9));
+    // Masts behind the bridge
+    b.p = dark;
+    for (x, z, h) in [(0.0, 36.0, 13.0), (-3.0, 40.0, 8.0), (3.0, 40.0, 9.0)] {
+        b.lathe(vec3(x, 28.0, z), 5, &[(0.0, 0.7), (h, 0.12)], false);
+    }
+    // Hatches, vents and boxes all over the armour; always the same ones
+    let mut rng = Rng::new(7);
+    for i in 0..170 {
+        let up = if i % 2 == 0 { 1.0 } else { -1.0 };
+        let (z, wide, y) = match i % 10 {
+            0..=5 => (rng.range(-49.0, 42.0), 16.0, 20.4),
+            6 | 7 => (rng.range(-134.0, -104.0), 12.0, 13.6),
+            _ => (rng.range(76.0, 104.0), 17.0, 19.6),
+        };
+        b.p = [hull, dark, plate, plate, hull, red][rng.below(6)];
+        let half = vec3(rng.range(0.8, 3.0), rng.range(0.5, 1.5), rng.range(0.8, 3.6));
+        b.cuboid(vec3(rng.range(-wide, wide), y * up, z), half);
+    }
+    // Spine, bridge and red markings
+    b.p = hull.windows();
+    b.hull(0.0, 8, 0.35, &[(-46.0, 7.0, 3.0, 20.0), (-20.0, 9.0, 4.5, 21.0), (50.0, 9.0, 4.5, 22.0), (66.0, 6.0, 3.0, 19.0)], false);
+    b.p = plate.windows();
+    b.hull(0.0, 8, 0.45, &[(6.0, 4.0, 2.0, 26.5), (14.0, 6.5, 3.2, 26.8), (32.0, 6.0, 3.0, 26.5)], false);
+    b.p = hot;
+    b.cuboid(vec3(0.0, 27.6, 8.0), vec3(4.6, 0.5, 1.6));
+    b.p = red;
+    b.cuboid(vec3(0.0, 14.8, -118.0), vec3(5.0, 1.4, 16.0));
+    b.cuboid(vec3(0.0, -14.8, -118.0), vec3(5.0, 1.0, 16.0));
+
+    // The belly is what the player sees most: bays, lights and guns
+    b.p = dark;
+    b.cuboid(vec3(0.0, -20.6, -5.0), vec3(9.0, 1.6, 42.0));
+    b.p = amber;
+    for i in 0..7 {
+        b.cuboid(vec3(0.0, -22.3, -40.0 + i as f32 * 12.0), vec3(6.0, 0.3, 1.2));
+    }
+
     b.both(|b| {
+        // Jaws, eyes and armour blades along the head
+        b.p = plate;
+        b.blade((vec3(9.0, 1.0, -146.0), vec3(20.0, 1.0, -112.0), 6.0), (vec3(11.0, -4.0, -152.0), vec3(27.0, -6.0, -110.0), 1.2));
         b.p = red;
-        b.hull(12.6, 8, 0.6, &[(-28.0, 0.6, 2.0, -1.0), (-10.0, 3.0, 3.2, 0.0), (40.0, 4.6, 4.0, 0.0), (56.0, 3.0, 3.0, 0.0)], false);
+        b.blade((vec3(20.0, 5.0, -132.0), vec3(24.0, 5.0, -96.0), 2.0), (vec3(33.0, 8.0, -104.0), vec3(33.0, 8.0, -90.0), 0.4));
         b.p = hot;
-        b.cuboid(vec3(17.3, 0.0, 22.0), vec3(0.35, 0.5, 17.0));
-        // Engines
-        b.p = dark;
-        b.hull(13.0, 10, 1.0, &[(46.0, 3.0, 3.0, -1.0), (58.0, 6.2, 6.2, -1.0), (76.0, 5.4, 5.4, -1.0)], false);
-        b.p = paint(0xffa040).glow(1.0);
-        b.hull(13.0, 10, 1.0, &[(75.0, 4.4, 4.4, -1.0), (76.6, 4.0, 4.0, -1.0)], false);
-        // Guns
-        for (x, y, z) in [(6.0, 7.0, -42.0), (9.5, 13.5, 4.0), (12.0, 10.5, 34.0)] {
-            b.p = red;
-            b.ball(vec3(x, y, z), vec3(2.6, 1.8, 2.6), 8, 5, false);
+        b.cuboid(vec3(21.2, 4.2, -126.0), vec3(1.6, 0.6, 6.0));
+        b.cuboid(vec3(12.0, 5.2, -143.2), vec3(4.0, 0.5, 2.0));
+        // Spikes on the pods, big wings at the stern
+        b.p = plate;
+        b.blade((vec3(43.5, 2.0, -58.0), vec3(43.5, 2.0, -30.0), 3.0), (vec3(46.0, 1.0, -84.0), vec3(46.0, 1.0, -76.0), 0.4));
+        b.blade((vec3(30.0, 4.0, 72.0), vec3(30.0, 4.0, 106.0), 2.4), (vec3(52.0, 15.0, 108.0), vec3(52.0, 15.0, 122.0), 0.6));
+        b.p = red;
+        b.blade((vec3(47.6, 12.8, 100.8), vec3(47.6, 12.8, 118.8), 1.1), (vec3(52.3, 15.2, 108.4), vec3(52.3, 15.2, 122.4), 0.7));
+        // Missile tubes along the shoulders
+        for i in 0..12 {
+            let z = -44.0 + i as f32 * 7.4;
             b.p = dark;
-            b.hull(x, 6, 1.0, &[(z + 2.0, 0.4, 0.4, y + 0.6), (z + 8.0, 0.3, 0.3, y + 1.4)], false);
+            b.cuboid(vec3(23.0, 17.4, z), vec3(2.2, 1.4, 2.6));
+            b.p = hot;
+            b.cuboid(vec3(23.0, 18.9, z), vec3(1.2, 0.15, 1.4));
+        }
+        // Main batteries: three long barrels each
+        for (z, up) in [(-26.0, 1.0), (22.0, 1.0), (-26.0, -1.0), (22.0, -1.0)] {
+            b.p = plate;
+            b.hull(13.0, 8, 0.6, &[(z - 5.0, 3.6, 1.8, 22.6 * up), (z - 2.0, 5.4, 2.8, 22.8 * up), (z + 5.0, 5.0, 2.6, 22.6 * up)], false);
+            for d in [-2.6, 0.0, 2.6] {
+                b.p = dark;
+                b.hull(13.0 + d, 6, 1.0, &[(z - 19.0, 0.65, 0.65, 24.2 * up), (z - 4.0, 0.85, 0.85, 23.2 * up)], false);
+                b.p = hot;
+                b.hull(13.0 + d, 6, 1.0, &[(z - 19.4, 0.4, 0.4, 24.2 * up), (z - 18.9, 0.5, 0.5, 24.2 * up)], false);
+            }
+        }
+        // Lit decks between the ribs
+        b.p = hull.windows();
+        b.cuboid(vec3(27.4, 0.0, -4.0), vec3(1.6, 4.4, 47.0));
+        b.cuboid(vec3(12.6, 1.0, -74.0), vec3(1.6, 5.0, 12.0));
+        // Arms and flight pod
+        b.p = dark;
+        for z in [-30.0, 2.0, 34.0] {
+            b.cuboid(vec3(33.0, -2.0, z), vec3(8.0, 3.4, 6.0));
+        }
+        b.p = plate;
+        b.hull(43.5, 8, 0.45, &[(-62.0, 6.6, 5.0, -2.0), (-54.0, 8.4, 7.4, -2.0), (52.0, 8.4, 7.4, -2.0), (60.0, 6.8, 5.4, -2.0)], false);
+        b.p = dark;
+        b.cuboid(vec3(43.5, -2.0, -61.8), vec3(5.4, 3.4, 0.6));
+        b.p = amber;
+        b.cuboid(vec3(43.5, -4.6, -62.3), vec3(4.8, 0.5, 0.4));
+        b.p = hull.windows();
+        b.cuboid(vec3(51.0, -2.0, -1.0), vec3(1.0, 3.0, 48.0));
+        b.p = red;
+        for z in [-44.0, -36.0] {
+            b.hull(43.5, 8, 0.45, &[(z, 8.9, 7.9, -2.0), (z + 4.0, 8.9, 7.9, -2.0)], false);
+        }
+        // Engines
+        for (x, y, size) in [(12.0, 9.0, 8.0), (12.0, -9.0, 8.0), (31.0, 0.0, 9.0)] {
+            b.p = dark;
+            b.hull(x, 10, 1.0, &[(100.0, size * 0.8, size * 0.8, y), (112.0, size, size, y), (130.0, size * 0.86, size * 0.86, y)], false);
+            b.p = paint(0xffa040).glow(1.0);
+            b.hull(x, 10, 1.0, &[(129.0, size * 0.72, size * 0.72, y), (134.0, size * 0.6, size * 0.6, y), (150.0, 0.3, 0.3, y)], true);
+        }
+        // Gun turrets above and below
+        for z in [-122.0, -46.0, 2.0, 40.0, 90.0] {
+            for up in [1.0, -1.0] {
+                let (x, y) = if z < -100.0 { (11.0, 14.0) } else { (17.0, 20.0) };
+                b.p = red;
+                b.ball(vec3(x, y * up, z), vec3(3.4, 2.4, 3.4), 8, 4, false);
+                b.p = dark;
+                for d in [-1.1, 1.1] {
+                    b.hull(x + d, 5, 1.0, &[(z - 10.0, 0.4, 0.4, (y + 2.0) * up), (z - 2.0, 0.6, 0.6, (y + 0.8) * up)], false);
+                }
+            }
         }
     });
 }

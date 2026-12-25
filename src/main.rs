@@ -106,7 +106,7 @@ fn screenshot(opts: &app::Options, shot: &Shot) -> Result<()> {
     let level = opts.level.unwrap_or(0);
     let t = std::time::Instant::now();
     let map = Arc::new(app::build_checked(level, opts.seed.unwrap_or(1), &AtomicU32::new(0)));
-    log::info!("map built in {:.2} s: {:?}", t.elapsed().as_secs_f32(), map.zones);
+    log::info!("map built in {:.2} s: {:?}, battleships at {:?}", t.elapsed().as_secs_f32(), map.zones, map.ships.iter().map(|s| -s.0.z as i32).collect::<Vec<_>>());
     let mut r = Renderer::new(None, opts.size, shot.quality)?;
     r.load(&map);
     let ctx = egui::Context::default();

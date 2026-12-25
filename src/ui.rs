@@ -2,7 +2,7 @@
 
 use crate::game::{Game, Phase, gift_color};
 use crate::level::{CEILING, levels};
-use crate::map::{Foe, Map, PICTURE, PICTURE_SIDE, ROW, START, Zone};
+use crate::map::{Foe, Map, PICTURE, PICTURE_SIDE, ROW, SHIP, START, Zone};
 use crate::render::Quality;
 use egui::{Align2, Color32, CornerRadius, FontId, Mesh, Painter, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Vec2, pos2, vec2};
 use glam::{Mat4, Vec3};
@@ -321,8 +321,8 @@ impl Ui {
                 };
                 p.circle(pos2(x(-at.z), y(at.x)), size, c, Stroke::new(0.8, Color32::BLACK));
             }
-            for at in &m.ships {
-                p.rect(Rect::from_center_size(pos2(x(-at.z), y(at.x)), vec2(16.0, 6.0)), CornerRadius::same(2), RED, Stroke::new(1.0, Color32::WHITE), StrokeKind::Outside);
+            for (at, _) in &m.ships {
+                p.rect(Rect::from_center_size(pos2(x(-at.z), y(at.x)), vec2(7.0, 24.0)), CornerRadius::same(2), RED, Stroke::new(1.0, Color32::WHITE), StrokeKind::Outside);
             }
             for (k, at) in &m.gifts {
                 let c = gift_color(*k);
@@ -331,7 +331,7 @@ impl Ui {
             }
             text(p, pos2(r.left(), r.top() - 20.0), Align2::LEFT_CENTER, "START", 14.0, GREEN);
             text(p, pos2(r.right(), r.top() - 20.0), Align2::RIGHT_CENTER, "GATE", 14.0, CYAN);
-            text(p, pos2(mid.x, r.top() - 20.0), Align2::CENTER_CENTER, format!("Map {}   -   {:.0} km   -   {} enemies   -   {} cruise ships", m.seed, m.length / 1000.0, m.foes.len(), m.ships.len()), 14.0, PALE);
+            text(p, pos2(mid.x, r.top() - 20.0), Align2::CENTER_CENTER, format!("Map {}   -   {:.0} km   -   {} enemies   -   {} battleships", m.seed, m.length / 1000.0, m.foes.len(), m.ships.len()), 14.0, PALE);
             for (i, (s, z)) in m.zones.iter().enumerate().filter(|z| z.1.0 < m.length) {
                 let end = m.zones.get(i + 1).map_or(m.length, |n| n.0).min(m.length);
                 let name = match z {
@@ -421,8 +421,8 @@ impl Ui {
             }
 
             // How much the big ones can still take
-            for (_, e) in g.enemies.iter().filter(|(_, e)| matches!(e.kind, Foe::Cruiser | Foe::Launcher) && e.pos.distance(pl.pos) < 1300.0) {
-                let (all, high) = if e.kind == Foe::Cruiser { (g.level.ship_hp, 26.0) } else { (8.0, 20.0) };
+            for (_, e) in g.enemies.iter().filter(|(_, e)| matches!(e.kind, Foe::Battleship | Foe::Launcher) && e.pos.distance(pl.pos) < 1300.0) {
+                let (all, high) = if e.kind == Foe::Battleship { (g.level.ship_hp, 56.0) } else { (8.0, 20.0) };
                 if let Some(c) = on_screen(e.pos + Vec3::Y * high) {
                     bar(p, Rect::from_center_size(c, vec2(if all > 10.0 { 110.0 } else { 44.0 }, 8.0)), e.hp / all, if all > 10.0 { RED } else { MAGENTA });
                 }
@@ -493,7 +493,12 @@ impl Ui {
             let on = |w: Vec3| pos2(r.center().x + w.x / PICTURE_SIDE * r.width() / 2.0, r.bottom() - (-w.z - s + back) / (back + ahead) * r.height());
             let clip = p.with_clip_rect(r);
             for (_, e) in &g.enemies {
-                clip.circle(on(e.pos), 3.0, RED, Stroke::new(0.8, Color32::BLACK));
+                if e.kind == Foe::Battleship {
+                    let long = SHIP.x / PICTURE_SIDE * r.width();
+                    clip.rect(Rect::from_center_size(on(e.pos), vec2(long, 7.0)), CornerRadius::same(2), RED, Stroke::new(1.0, Color32::WHITE), StrokeKind::Outside);
+                } else {
+                    clip.circle(on(e.pos), 3.0, RED, Stroke::new(0.8, Color32::BLACK));
+                }
             }
             let c = on(pl.pos);
             let turn = egui::emath::Rot2::from_angle(pl.heading().atan());

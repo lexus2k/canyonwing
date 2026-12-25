@@ -81,15 +81,17 @@ pub enum Foe {
     Mine,
     /// Sends homing missiles; guards cities.
     Launcher,
-    /// A huge ship, nearly standing still.
-    Cruiser,
+    /// A huge ship that slowly crosses the route.
+    Battleship,
 }
 
-/// Half the size of a cruise ship.
-pub const SHIP: Vec3 = vec3(21.0, 17.0, 80.0);
-/// How fast cruise ships move away, and how far they get before the player passes.
-pub const SHIP_SPEED: f32 = 7.0;
-const SHIP_WAY: f32 = 260.0;
+/// Battleships fly across the route. Half the length, height and width.
+pub const SHIP: Vec3 = vec3(150.0 * SHIP_SIZE, 30.0 * SHIP_SIZE, 52.0 * SHIP_SIZE);
+/// The model is 300 long.
+pub const SHIP_SIZE: f32 = 1.25;
+pub const SHIP_SPEED: f32 = 12.0;
+/// Ships appear this far ahead, hidden by the haze.
+pub const SHIP_SEEN: f32 = 3150.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Gift {
@@ -114,8 +116,9 @@ pub struct Map {
     pub objects: Vec<Vec<Object>>,
     /// Sorted by distance.
     pub foes: Vec<(Foe, Vec3)>,
-    /// Cruise ships, sorted; apart from the others because they are seen from far away.
-    pub ships: Vec<Vec3>,
+    /// Battleships, sorted: where they cross the route, and to which side (-1 left, 1 right).
+    /// Apart from the others because they are seen from far away.
+    pub ships: Vec<(Vec3, f32)>,
     pub gifts: Vec<(Gift, Vec3)>,
     /// Bird's eye picture: one column per row of ground, `PICTURE` pixels high.
     pub picture: Vec<[u8; 4]>,
@@ -397,7 +400,7 @@ impl Map {
             s += l.gap * rng.range(0.75, 1.25);
         }
         self.guard_cities(l);
-        self.place_ships(rng);
+        self.place_ships(l, rng);
         self.foes.sort_by(|a, b| b.1.z.total_cmp(&a.1.z));
 
         let mut s = 450.0;
@@ -440,27 +443,30 @@ impl Map {
         self.zones.iter().enumerate().filter(|(_, z)| z.1 == Zone::City).map(|(i, z)| (z.0, end(i))).filter(|c| c.1 < self.length - 200.0).collect()
     }
 
-    /// Cruise ships hang over the sea and wide valleys, beside the route and never on it.
-    fn place_ships(&mut self, rng: &mut Rng) {
+    /// Battleships cross high above the route, so there is always room below them.
+    fn place_ships(&mut self, l: &Level, rng: &mut Rng) {
+        // How far a ship moves until the player gets there
+        let run = SHIP_SPEED * SHIP_SEEN / l.speed;
         for i in 1..self.zones.len() - 1 {
             let (from, kind) = self.zones[i];
             let to = self.zones[i + 1].0;
-            if to > self.length - 300.0 || !matches!(kind, Zone::Sea | Zone::Hills | Zone::Forest) || (kind != Zone::Sea && rng.chance(0.35)) {
+            if to > self.length - 300.0 || !matches!(kind, Zone::Sea | Zone::Hills | Zone::Forest) || (kind != Zone::Sea && rng.chance(0.3)) {
                 continue;
             }
-            for _ in 0..40 {
-                let s = rng.range(from + 200.0, to - 200.0);
-                let x = self.way(s).x + rng.sign() * rng.range(75.0, 190.0);
-                let y = rng.range(80.0, 135.0);
-                let free = (0..=20).all(|k| {
-                    let at = s - SHIP.z + (SHIP_WAY + 2.0 * SHIP.z) * k as f32 / 20.0;
-                    let w = self.way(at);
-                    (x - w.x).abs() > SHIP.x + 32.0
-                        && [-1.0, 0.0, 1.0].iter().all(|d| self.height(x + d * SHIP.x, at) < y - SHIP.y - 12.0)
-                        && !self.hits_object(vec3(x, y - SHIP.y, -at), SHIP.x)
-                });
-                if free {
-                    self.ships.push(vec3(x, y, -s));
+            for _ in 0..80 {
+                let s = rng.range(from + 120.0, to - 120.0);
+                let dir = rng.sign();
+                let x = self.way(s).x + rng.range(-50.0, 50.0);
+                let mut top: f32 = 0.0;
+                for k in 0..=40 {
+                    let at = x + dir * lerp(-run - SHIP.x, SHIP.x + 80.0, k as f32 / 40.0);
+                    for j in -2..=2 {
+                        top = top.max(self.height(at, s + j as f32 * SHIP.z / 2.0));
+                    }
+                }
+                let y = (top + SHIP.y + 14.0).max(rng.range(164.0, 190.0));
+                if y < 222.0 {
+                    self.ships.push((vec3(x, y, -s), dir));
                     break;
                 }
             }
@@ -567,8 +573,8 @@ fn lay_ways(l: &Level, rng: &mut Rng, zones: &[(f32, Zone)], mixes: &[[f32; 6]])
             let calm = smoothstep(0.0, 700.0, s);
             let turn = bend.at(s / 520.0, 0.5) * 2.0 + bend.at(s / 230.0, 7.5) * 0.5;
             x += ((turn * l.bend - x / 700.0).clamp(-l.bend, l.bend)) * ROW * calm;
-            // Some stretches open up to twice the width, the rest stays narrow
-            let open = 1.0 + smoothstep(0.12, 0.42, bend.at(s / 600.0, 11.5));
+            // Some stretches are wider, the rest stays narrow
+            let open = 1.0 + 0.55 * smoothstep(0.12, 0.42, bend.at(s / 600.0, 11.5));
             let half = l.half * mix[5] * open * (1.0 + 0.2 * bend.at(s / 300.0, 3.5));
             let river_half = 13.0 + 7.0 * bend.at(s / 400.0, 5.5);
             let river = x + bend.at(s / 210.0, 9.5) * (half - river_half - 12.0).max(0.0) * 0.55;
@@ -683,7 +689,7 @@ mod tests {
                     for k in 0..20 {
                         let w = m.way(lerp(z.0 + 200.0, end - 200.0, k as f32 / 20.0));
                         all += 1;
-                        wide += (w.half > levels()[level].half * 1.5) as i32;
+                        wide += (w.half > levels()[level].half * 1.3) as i32;
                     }
                 }
             }
@@ -694,7 +700,7 @@ mod tests {
     }
 
     #[test]
-    fn cities_are_guarded_and_ships_leave_the_way_free() {
+    fn cities_are_guarded_and_ships_leave_room_below() {
         for level in 0..4 {
             let mut ships = 0;
             for seed in 0..6 {
@@ -703,10 +709,9 @@ mod tests {
                     let n = m.foes.iter().filter(|(k, p)| *k == Foe::Launcher && -p.z > from && -p.z < to + 60.0).count();
                     assert!(n > 0, "level {level} seed {seed}: city at {from} has no launcher");
                 }
-                for p in &m.ships {
+                for (p, _) in &m.ships {
                     ships += 1;
-                    let w = m.way(-p.z);
-                    assert!((p.x - w.x).abs() > SHIP.x + 25.0);
+                    assert!(p.y - SHIP.y > 120.0, "too low to fly below");
                 }
             }
             assert!(ships >= 6, "level {level}: only {ships} ships on six maps");

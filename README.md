@@ -40,8 +40,8 @@ make dist-windows  # one canyonwing.exe in dist/, needs nothing else
 - Launchers guard the way in and out of every city with homing missiles. Four ways to
   survive: the pulse (E), shooting the missile, a sharp turn, or destroying the launcher
   first with a missile of your own. On the easy level the pulse goes off by itself.
-- Cruise ships hang beside the route, over the sea and wide valleys. They take many hits
-  and are worth 1500 points, but you can also just pass them.
+- Battleships, 375 m long, slowly cross the route over the sea and wide valleys. There is
+  always room to fly below them. They take many hits and are worth 1500 points.
 
 ## Levels
 
