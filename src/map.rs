@@ -1,0 +1,723 @@
+//! Builds a whole level before it starts: ground, rivers, seas, trees, cities, enemies.
+//!
+//! `s` is the distance flown; in the world it is -z. A canyon path is laid out first and
+//! the mountains are raised around it, so there is always a way through.
+
+use crate::level::{CEILING, Level, hex, levels};
+use crate::mesh::Model;
+use crate::util::{Noise, Rng, lerp, smoothstep};
+use glam::{Vec3, vec3};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+/// Distance between rows of ground points.
+pub const ROW: f32 = 10.0;
+/// Rows in one chunk.
+pub const CHUNK: usize = 20;
+pub const CHUNK_LEN: f32 = ROW * CHUNK as f32;
+/// How far the camera sees.
+pub const VIEW: f32 = 3200.0;
+/// The ground starts this far behind the starting line.
+pub const START: f32 = -400.0;
+/// The player is held inside this half width.
+pub const SIDE: f32 = 760.0;
+const EDGE: f32 = 2600.0;
+const FINE: f32 = 9.0;
+const BLOCK: f32 = 70.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Zone {
+    Hills,
+    Canyon,
+    Sea,
+    City,
+    Forest,
+}
+const ZONES: [Zone; 5] = [Zone::Hills, Zone::Canyon, Zone::Sea, Zone::City, Zone::Forest];
+
+/// Mountains, hills, sea, trees, city, canyon width.
+fn mix_of(z: Zone) -> [f32; 6] {
+    match z {
+        Zone::Hills => [0.22, 1.0, 0.0, 0.35, 0.0, 1.5],
+        Zone::Canyon => [1.0, 0.6, 0.0, 0.25, 0.0, 1.0],
+        Zone::Sea => [0.05, 0.4, 1.0, 0.25, 0.0, 1.7],
+        Zone::City => [0.1, 0.1, 0.0, 0.04, 1.0, 1.15],
+        Zone::Forest => [0.4, 0.9, 0.0, 1.0, 0.0, 1.35],
+    }
+}
+
+/// The canyon at one row.
+#[derive(Clone, Copy, Debug)]
+pub struct Way {
+    pub x: f32,
+    pub half: f32,
+    /// Centre of the side canyon; the same as `x` where there is none.
+    pub side: f32,
+    pub river: f32,
+    pub river_half: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Solid {
+    /// Half width and height.
+    Box(f32, f32),
+    Round(f32, f32),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Object {
+    pub model: Model,
+    pub pos: Vec3,
+    pub scale: Vec3,
+    pub turn: f32,
+    pub tint: Vec3,
+    pub solid: Solid,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Foe {
+    Drone,
+    Turret,
+    Fighter,
+    Mine,
+    /// Sends homing missiles; guards cities.
+    Launcher,
+    /// A huge ship, nearly standing still.
+    Cruiser,
+}
+
+/// Half the size of a cruise ship.
+pub const SHIP: Vec3 = vec3(21.0, 17.0, 80.0);
+/// How fast cruise ships move away, and how far they get before the player passes.
+pub const SHIP_SPEED: f32 = 7.0;
+const SHIP_WAY: f32 = 260.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Gift {
+    Shield,
+    Missiles,
+    Points,
+}
+
+pub struct Map {
+    pub level: usize,
+    pub seed: u64,
+    pub length: f32,
+    /// Sideways position of each column; close together in the middle.
+    pub xs: Vec<f32>,
+    pub rows: usize,
+    pub heights: Vec<f32>,
+    /// Light reaching each point, city share.
+    pub extra: Vec<[f32; 2]>,
+    ways: Vec<Way>,
+    pub zones: Vec<(f32, Zone)>,
+    /// Objects per chunk.
+    pub objects: Vec<Vec<Object>>,
+    /// Sorted by distance.
+    pub foes: Vec<(Foe, Vec3)>,
+    /// Cruise ships, sorted; apart from the others because they are seen from far away.
+    pub ships: Vec<Vec3>,
+    pub gifts: Vec<(Gift, Vec3)>,
+    /// Bird's eye picture: one column per row of ground, `PICTURE` pixels high.
+    pub picture: Vec<[u8; 4]>,
+}
+
+pub const PICTURE: usize = 128;
+/// Half the width of ground shown in the picture.
+pub const PICTURE_SIDE: f32 = 860.0;
+
+fn columns() -> Vec<f32> {
+    let mut right = vec![];
+    let (mut x, mut step) = (0.0, FINE);
+    while x < EDGE {
+        x += step;
+        if x > SIDE + 60.0 {
+            step *= 1.05;
+        }
+        right.push(x);
+    }
+    right.iter().rev().map(|x| -x).chain([0.0]).chain(right.iter().copied()).collect()
+}
+
+impl Map {
+    /// `progress` runs from 0 to 100.
+    pub fn build(level: usize, seed: u64, progress: &AtomicU32) -> Map {
+        let l = &levels()[level];
+        let mut rng = Rng::new(seed.wrapping_mul(31).wrapping_add(level as u64));
+        let noise = Noise(rng.next() as u32);
+        let xs = columns();
+        let rows = (((l.length + VIEW + 600.0 - START) / CHUNK_LEN).ceil() as usize) * CHUNK + 1;
+        let zones = lay_zones(l, &mut rng);
+        let mixes: Vec<[f32; 6]> = (0..rows).map(|r| zone_mix(&zones, START + r as f32 * ROW)).collect();
+        let ways = lay_ways(l, &mut rng, &zones, &mixes);
+
+        let mut heights = vec![0.0; rows * xs.len()];
+        let mut extra = vec![[1.0, 0.0]; rows * xs.len()];
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let done = AtomicU32::new(0);
+        let per = rows.div_ceil(threads);
+        std::thread::scope(|scope| {
+            for (t, (hs, es)) in heights.chunks_mut(per * xs.len()).zip(extra.chunks_mut(per * xs.len())).enumerate() {
+                let (xs, ways, mixes, done) = (&xs, &ways, &mixes, &done);
+                scope.spawn(move || {
+                    for (i, (hs, es)) in hs.chunks_mut(xs.len()).zip(es.chunks_mut(xs.len())).enumerate() {
+                        let r = t * per + i;
+                        let s = START + r as f32 * ROW;
+                        for (c, &x) in xs.iter().enumerate() {
+                            hs[c] = ground(l, noise, &ways[r], &mixes[r], x, s);
+                            es[c][1] = mixes[r][4] * (1.0 - smoothstep(820.0, 960.0, x.abs()));
+                        }
+                        progress.store(5 + done.fetch_add(1, Ordering::Relaxed) * 60 / rows as u32, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+
+        let mut m = Map { level, seed, length: l.length, xs, rows, heights, extra, ways, zones, objects: vec![], foes: vec![], ships: vec![], gifts: vec![], picture: vec![] };
+        m.shade();
+        progress.store(75, Ordering::Relaxed);
+        m.objects = vec![vec![]; (rows - 1) / CHUNK];
+        m.plant(l, noise, &mixes, &mut rng);
+        m.build_cities(l, &mixes, &mut rng);
+        progress.store(88, Ordering::Relaxed);
+        m.place_foes(l, &mut rng);
+        m.paint(l);
+        progress.store(100, Ordering::Relaxed);
+        m
+    }
+
+    pub fn way(&self, s: f32) -> Way {
+        let f = ((s - START) / ROW).clamp(0.0, (self.rows - 2) as f32);
+        let (a, b, t) = (self.ways[f as usize], self.ways[f as usize + 1], f.fract());
+        Way {
+            x: lerp(a.x, b.x, t),
+            half: lerp(a.half, b.half, t),
+            side: lerp(a.side, b.side, t),
+            river: lerp(a.river, b.river, t),
+            river_half: lerp(a.river_half, b.river_half, t),
+        }
+    }
+
+    /// Ground height, exactly on the drawn triangles.
+    pub fn height(&self, x: f32, s: f32) -> f32 {
+        let f = ((s - START) / ROW).clamp(0.0, self.rows as f32 - 1.001);
+        let n = self.xs.len();
+        let c = self.xs.partition_point(|&v| v <= x).clamp(1, n - 1) - 1;
+        let u = ((x - self.xs[c]) / (self.xs[c + 1] - self.xs[c])).clamp(0.0, 1.0);
+        let (r, v) = (f as usize, f.fract());
+        let h = |r: usize, c: usize| self.heights[r * n + c];
+        let (a, b, d, e) = (h(r, c), h(r, c + 1), h(r + 1, c), h(r + 1, c + 1));
+        if u + v <= 1.0 { a + (b - a) * u + (d - a) * v } else { e + (d - e) * (1.0 - u) + (b - e) * (1.0 - v) }
+    }
+
+    /// Ground or water, whichever is higher.
+    pub fn surface(&self, x: f32, s: f32) -> f32 {
+        self.height(x, s).max(0.0)
+    }
+
+    /// Whether a ball touches a building or a tree.
+    pub fn hits_object(&self, p: Vec3, r: f32) -> bool {
+        let c = ((-p.z - START) / CHUNK_LEN) as isize;
+        (c - 1..=c + 1).filter_map(|c| self.objects.get(usize::try_from(c).ok()?)).flatten().any(|o| {
+            let d = p - o.pos;
+            match o.solid {
+                Solid::Box(w, h) => d.x.abs() < w + r && d.z.abs() < w + r && d.y < h + r,
+                Solid::Round(w, h) => d.x * d.x + d.z * d.z < (w + r) * (w + r) && d.y < h + r,
+            }
+        })
+    }
+
+    /// Whether the way is open: the middle of the canyon has to be free from 35 m upwards.
+    pub fn check(&self) -> Result<(), String> {
+        let mut s = 0.0;
+        while s < self.length + 300.0 {
+            let w = self.way(s);
+            for side in [-0.6, 0.0, 0.6] {
+                let x = w.x + side * w.half;
+                if self.height(x, s) > 33.0 {
+                    return Err(format!("ground blocks the canyon at {s}"));
+                }
+            }
+            for dx in [-14.0, 0.0, 14.0] {
+                if self.hits_object(vec3(w.x + dx, 38.0, -s), 4.0) {
+                    return Err(format!("a building blocks the canyon at {s}"));
+                }
+            }
+            if w.x.abs() > SIDE - 60.0 {
+                return Err(format!("the canyon leaves the map at {s}"));
+            }
+            s += 5.0;
+        }
+        Ok(())
+    }
+
+    /// Darkens points that lie lower than their surroundings.
+    fn shade(&mut self) {
+        let n = self.xs.len();
+        for r in 0..self.rows {
+            for c in 0..n {
+                let h = self.heights[r * n + c].max(0.0);
+                let mut over = 0.0;
+                for (dr, dc) in [(0, 5), (0, -5), (5, 0), (-5, 0), (3, 3), (3, -3), (-3, 3), (-3, -3)] {
+                    let (r2, c2) = ((r as isize + dr).clamp(0, self.rows as isize - 1) as usize, (c as isize + dc).clamp(0, n as isize - 1) as usize);
+                    over += (self.heights[r2 * n + c2] - h).max(0.0);
+                }
+                self.extra[r * n + c][0] = 1.0 / (1.0 + over / 8.0 / 45.0);
+            }
+        }
+    }
+
+    fn put(&mut self, o: Object) {
+        let c = ((-o.pos.z - START) / CHUNK_LEN) as usize;
+        if let Some(list) = self.objects.get_mut(c) {
+            list.push(o);
+        }
+    }
+
+    fn plant(&mut self, l: &Level, noise: Noise, mixes: &[[f32; 6]], rng: &mut Rng) {
+        let patch = Noise(noise.0 ^ 77);
+        let leaves = l.look.leaves.map(hex);
+        for r in 0..self.rows - 2 {
+            let s0 = START + r as f32 * ROW;
+            let mix = mixes[r];
+            for i in -70i32..70 {
+                let (x, s) = (i as f32 * 14.0 + rng.range(0.0, 14.0), s0 + rng.range(0.0, ROW));
+                let grove = patch.fbm(x / 170.0, s / 170.0, 2);
+                let p = mix[3] * smoothstep(-0.25, 0.45, grove) * 0.5 + 0.004;
+                if !rng.chance(p) {
+                    continue;
+                }
+                let h = self.height(x, s);
+                let steep = (self.height(x + 5.0, s) - self.height(x - 5.0, s)).abs().max((self.height(x, s + 5.0) - self.height(x, s - 5.0)).abs()) / 10.0;
+                if h < 2.5 || h > 330.0 || steep > 0.9 {
+                    continue;
+                }
+                let size = rng.range(0.7, 1.35);
+                let kind = rng.f();
+                let (model, r, high) = if steep > 0.6 || kind < 0.05 {
+                    (Model::Rock, 2.4, 2.5)
+                } else if l.desert {
+                    if h < 14.0 && kind < 0.5 { (Model::Palm, 1.0, 11.0) } else { (Model::Cactus, 1.2, 8.0) }
+                } else if h < 9.0 && mix[2] > 0.4 {
+                    (Model::Palm, 1.0, 11.0)
+                } else if l.look.night > 0.5 && kind < 0.17 {
+                    (Model::Crystal, 1.6, 9.0)
+                } else if h > 70.0 || l.look.night > 0.5 || patch.at(x / 260.0, s / 260.0 + 9.0) > 0.1 {
+                    (Model::Pine, 1.7, 12.0)
+                } else {
+                    (Model::Tree, 2.6, 9.5)
+                };
+                let tint = match model {
+                    Model::Rock => hex(l.look.rock[1]),
+                    Model::Crystal => leaves[2],
+                    _ => leaves[if rng.chance(0.1) && model == Model::Tree { 2 } else { rng.below(2) }] * rng.range(0.8, 1.2),
+                };
+                let turn = rng.range(0.0, 6.28);
+                self.put(Object { model, pos: vec3(x, h - 0.4, -s), scale: Vec3::splat(size), turn, tint, solid: Solid::Round(r * size, high * size) });
+            }
+        }
+    }
+
+    fn build_cities(&mut self, l: &Level, mixes: &[[f32; 6]], rng: &mut Rng) {
+        let accents = if l.desert { [0xffb060, 0x60ffe0, 0xff6040] } else { [0x40e0ff, 0xff50c0, 0xffd060] }.map(hex);
+        for j in (START / BLOCK) as i32..((self.rows as f32 * ROW + START) / BLOCK) as i32 - 1 {
+            let s = (j as f32 + 0.5) * BLOCK;
+            let city = mixes[((s - START) / ROW) as usize][4];
+            for i in -12i32..12 {
+                let x = (i as f32 + 0.5) * BLOCK;
+                if city < 0.6 || !rng.chance(0.82) {
+                    continue;
+                }
+                let wide = rng.range(13.0, 23.0);
+                let clear = [-BLOCK / 2.0, 0.0, BLOCK / 2.0].iter().all(|d| {
+                    let w = self.way(s + d);
+                    let free = (w.half * 0.55).max(32.0) + wide;
+                    (x - w.x).abs() > free && (x - w.side).abs() > free && (x - w.river).abs() > w.river_half + 14.0 + wide
+                });
+                let low = [-1.0, 0.0, 1.0].iter().map(|d| self.height(x + d * wide, s)).fold(f32::MAX, f32::min);
+                if !clear || low < 2.0 {
+                    continue;
+                }
+                let high = 45.0 + 170.0 * rng.f().powf(1.6);
+                let tint = accents[rng.below(3)];
+                let (model, scale, solid) = match rng.below(6) {
+                    0 => (Model::Dome, Vec3::splat(wide), Solid::Round(wide * 0.9, wide * 0.8)),
+                    1 => (Model::Needle, vec3(wide, high * 1.2, wide), Solid::Round(wide * 0.35, high * 1.2)),
+                    2 => (Model::Saucer, vec3(wide, high * 0.7, wide), Solid::Round(wide, high * 0.7)),
+                    3 => (Model::Pyramid, vec3(wide, wide * 2.2, wide), Solid::Box(wide * 0.72, wide * 1.8)),
+                    4 => (Model::Twist, vec3(wide * 0.8, high, wide * 0.8), Solid::Round(wide * 0.8, high)),
+                    _ => (Model::Tower, vec3(wide * 0.85, high, wide * 0.85), Solid::Box(wide * 0.8, high)),
+                };
+                self.put(Object { model, pos: vec3(x, low - 1.5, -s), scale, turn: 0.0, tint, solid });
+            }
+        }
+    }
+
+    fn place_foes(&mut self, l: &Level, rng: &mut Rng) {
+        let total: f32 = l.enemies.iter().sum();
+        let mut s = 700.0;
+        while s < self.length - 350.0 {
+            let mut k = rng.f() * total;
+            let kind = (0..4)
+                .find(|&i| {
+                    k -= l.enemies[i];
+                    k < 0.0
+                })
+                .unwrap_or(0);
+            let w = self.way(s);
+            match kind {
+                0 | 2 => {
+                    let n = if kind == 0 { 2 + rng.below(3) } else { 1 + rng.below(2) };
+                    let y = rng.range(55.0, 120.0);
+                    for i in 0..n {
+                        let x = w.x + (i as f32 - (n as f32 - 1.0) / 2.0) * 22.0;
+                        self.foes.push((if kind == 0 { Foe::Drone } else { Foe::Fighter }, vec3(x, y + (i % 2) as f32 * 14.0, -s)));
+                    }
+                }
+                1 => {
+                    for side in if rng.chance(0.5) { vec![-1.0, 1.0] } else { vec![rng.sign()] } {
+                        let at = s + rng.range(-40.0, 40.0);
+                        let w = self.way(at);
+                        let x = (0..12).map(|i| w.x + side * w.half * (0.55 + i as f32 * 0.06)).find(|&x| {
+                            let h = self.height(x, at);
+                            h > 3.0 && h < 60.0 && !self.hits_object(vec3(x, h + 4.0, -at), 6.0)
+                        });
+                        if let Some(x) = x {
+                            self.foes.push((Foe::Turret, vec3(x, self.height(x, at), -at)));
+                        }
+                    }
+                }
+                _ => {
+                    for _ in 0..5 {
+                        let at = s + rng.range(-90.0, 90.0);
+                        let w = self.way(at);
+                        self.foes.push((Foe::Mine, vec3(w.x + rng.range(-0.6, 0.6) * w.half, rng.range(45.0, 130.0), -at)));
+                    }
+                }
+            }
+            s += l.gap * rng.range(0.75, 1.25);
+        }
+        self.guard_cities(l);
+        self.place_ships(rng);
+        self.foes.sort_by(|a, b| b.1.z.total_cmp(&a.1.z));
+
+        let mut s = 450.0;
+        let mut n = 0;
+        while s < self.length - 200.0 {
+            let w = self.way(s);
+            // Side canyons are worth a visit
+            let x = if (w.side - w.x).abs() > w.half * 2.0 && rng.chance(0.7) { w.side } else { w.x + rng.range(-0.45, 0.45) * w.half };
+            let gift = [Gift::Points, Gift::Missiles, Gift::Points, Gift::Shield][n % 4];
+            self.gifts.push((gift, vec3(x, rng.range(42.0, 100.0), -s)));
+            n += 1;
+            s += rng.range(330.0, 520.0);
+        }
+    }
+
+    /// Missile launchers beside the way into every city, inside, and at the way out.
+    fn guard_cities(&mut self, l: &Level) {
+        for (from, to) in self.cities() {
+            let mid = (from + to) / 2.0;
+            for (at, n) in [(from + 50.0, l.launchers[0]), (mid, l.launchers[1]), (to - 60.0, l.launchers[2])] {
+                for i in 0..n {
+                    let side = if i % 2 == 0 { 1.0 } else { -1.0 };
+                    let spot = (0..60).find_map(|k| {
+                        // Close to the route first, then further along and further out
+                        let s = at + (k / 12) as f32 * 14.0;
+                        let w = self.way(s);
+                        let x = w.x + side * (34.0 + (k % 12) as f32 * 9.0);
+                        let h = self.height(x, s);
+                        (h > 3.0 && h < 60.0 && !self.hits_object(vec3(x, h + 5.0, -s), 9.0)).then_some(vec3(x, h, -s))
+                    });
+                    self.foes.extend(spot.map(|p| (Foe::Launcher, p)));
+                }
+            }
+        }
+    }
+
+    /// Start and end of every city on the way.
+    pub fn cities(&self) -> Vec<(f32, f32)> {
+        let end = |i: usize| self.zones.get(i + 1).map_or(self.length, |z| z.0);
+        self.zones.iter().enumerate().filter(|(_, z)| z.1 == Zone::City).map(|(i, z)| (z.0, end(i))).filter(|c| c.1 < self.length - 200.0).collect()
+    }
+
+    /// Cruise ships hang over the sea and wide valleys, beside the route and never on it.
+    fn place_ships(&mut self, rng: &mut Rng) {
+        for i in 1..self.zones.len() - 1 {
+            let (from, kind) = self.zones[i];
+            let to = self.zones[i + 1].0;
+            if to > self.length - 300.0 || !matches!(kind, Zone::Sea | Zone::Hills | Zone::Forest) || (kind != Zone::Sea && rng.chance(0.35)) {
+                continue;
+            }
+            for _ in 0..40 {
+                let s = rng.range(from + 200.0, to - 200.0);
+                let x = self.way(s).x + rng.sign() * rng.range(75.0, 190.0);
+                let y = rng.range(80.0, 135.0);
+                let free = (0..=20).all(|k| {
+                    let at = s - SHIP.z + (SHIP_WAY + 2.0 * SHIP.z) * k as f32 / 20.0;
+                    let w = self.way(at);
+                    (x - w.x).abs() > SHIP.x + 32.0
+                        && [-1.0, 0.0, 1.0].iter().all(|d| self.height(x + d * SHIP.x, at) < y - SHIP.y - 12.0)
+                        && !self.hits_object(vec3(x, y - SHIP.y, -at), SHIP.x)
+                });
+                if free {
+                    self.ships.push(vec3(x, y, -s));
+                    break;
+                }
+            }
+        }
+    }
+
+    fn paint(&mut self, l: &Level) {
+        let k = &l.look;
+        let (g, r, w, sand, snow) = (hex(k.grass[0]), hex(k.rock[1]), hex(k.water[1]), hex(k.sand), hex(k.snow));
+        self.picture = vec![[0; 4]; self.rows * PICTURE];
+        for row in 0..self.rows {
+            let s = START + row as f32 * ROW;
+            for y in 0..PICTURE {
+                let x = ((y as f32 + 0.5) / PICTURE as f32 * 2.0 - 1.0) * PICTURE_SIDE;
+                let h = self.height(x, s);
+                let slope = self.height(x + 9.0, s) - h + self.height(x, s + 9.0) - h;
+                let base = if h < 0.0 {
+                    w
+                } else if h < 4.0 {
+                    sand
+                } else if h > k.snow_line {
+                    snow
+                } else {
+                    g.lerp(r, smoothstep(40.0, 170.0, h))
+                };
+                let light = if h < 0.0 { 0.9 } else { (0.85 - slope * 0.035).clamp(0.35, 1.5) };
+                let c = base * light;
+                let b = |v: f32| (v.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0) as u8;
+                self.picture[y * self.rows + row] = [b(c.x), b(c.y), b(c.z), 255];
+            }
+        }
+        for o in self.objects.iter().flatten() {
+            let half = match o.solid {
+                Solid::Box(w, _) | Solid::Round(w, _) if w > 6.0 => w,
+                _ => continue,
+            };
+            let col = ((-o.pos.z - START) / ROW) as i32;
+            let row = ((o.pos.x / PICTURE_SIDE + 1.0) / 2.0 * PICTURE as f32) as i32;
+            let n = (half / 10.0) as i32;
+            for (a, b) in (-n..=n).flat_map(|a| (-n..=n).map(move |b| (a, b))) {
+                let (c, r) = (col + a, row + b);
+                if (0..self.rows as i32).contains(&c) && (0..PICTURE as i32).contains(&r) {
+                    self.picture[r as usize * self.rows + c as usize] = [235, 240, 250, 255];
+                }
+            }
+        }
+    }
+}
+
+/// One zone of each kind first, then more by chance, never two alike in a row.
+fn lay_zones(l: &Level, rng: &mut Rng) -> Vec<(f32, Zone)> {
+    let mut bag = vec![Zone::Canyon, Zone::Sea, Zone::City, Zone::Forest];
+    let mut zones = vec![(START, Zone::Hills)];
+    let mut s = rng.range(700.0, 1000.0);
+    while s < l.length + VIEW {
+        let last = zones.last().unwrap().1;
+        let next = if !bag.is_empty() {
+            bag.swap_remove(rng.below(bag.len()))
+        } else {
+            loop {
+                let mut k = rng.f() * l.zones.iter().sum::<f32>();
+                let z = ZONES.iter().zip(l.zones).find(|(_, w)| {
+                    k -= w;
+                    k < 0.0
+                });
+                let z = z.map_or(Zone::Canyon, |z| *z.0);
+                if z != last {
+                    break z;
+                }
+            }
+        };
+        zones.push((s, next));
+        s += rng.range(1100.0, 1700.0);
+    }
+    zones
+}
+
+fn zone_mix(zones: &[(f32, Zone)], s: f32) -> [f32; 6] {
+    let i = zones.partition_point(|z| z.0 <= s).max(1) - 1;
+    let here = mix_of(zones[i].1);
+    let mut out = here;
+    const SOFT: f32 = 170.0;
+    let mut blend = |other: [f32; 6], t: f32| {
+        for k in 0..6 {
+            out[k] = lerp(here[k], other[k], t);
+        }
+    };
+    if i > 0 && s - zones[i].0 < SOFT {
+        blend(mix_of(zones[i - 1].1), 1.0 - smoothstep(-SOFT, SOFT, s - zones[i].0));
+    } else if i + 1 < zones.len() && zones[i + 1].0 - s < SOFT {
+        blend(mix_of(zones[i + 1].1), smoothstep(-SOFT, SOFT, s - zones[i + 1].0));
+    }
+    out
+}
+
+fn lay_ways(l: &Level, rng: &mut Rng, zones: &[(f32, Zone)], mixes: &[[f32; 6]]) -> Vec<Way> {
+    let bend = Noise(rng.next() as u32);
+    let mut x = 0.0;
+    let mut ways: Vec<Way> = mixes
+        .iter()
+        .enumerate()
+        .map(|(r, mix)| {
+            let s = START + r as f32 * ROW;
+            let calm = smoothstep(0.0, 700.0, s);
+            let turn = bend.at(s / 520.0, 0.5) * 2.0 + bend.at(s / 230.0, 7.5) * 0.5;
+            x += ((turn * l.bend - x / 700.0).clamp(-l.bend, l.bend)) * ROW * calm;
+            // Some stretches open up to twice the width, the rest stays narrow
+            let open = 1.0 + smoothstep(0.12, 0.42, bend.at(s / 600.0, 11.5));
+            let half = l.half * mix[5] * open * (1.0 + 0.2 * bend.at(s / 300.0, 3.5));
+            let river_half = 13.0 + 7.0 * bend.at(s / 400.0, 5.5);
+            let river = x + bend.at(s / 210.0, 9.5) * (half - river_half - 12.0).max(0.0) * 0.55;
+            Way { x, half, side: x, river, river_half }
+        })
+        .collect();
+    // A second canyon leaves the first and comes back, one per canyon zone
+    for (i, z) in zones.iter().enumerate() {
+        let end = zones.get(i + 1).map_or(f32::MAX, |n| n.0);
+        if !matches!(z.1, Zone::Canyon | Zone::Forest | Zone::Hills) || end == f32::MAX || z.0 < 0.0 {
+            continue;
+        }
+        let mid = (z.0 + end) / 2.0;
+        let at = ((mid - START) / ROW) as usize;
+        let dir = if ways[at.min(ways.len() - 1)].x > 0.0 { -1.0 } else { 1.0 };
+        let reach = l.half * 2.3 + rng.range(100.0, 140.0);
+        for (r, w) in ways.iter_mut().enumerate() {
+            let s = START + r as f32 * ROW;
+            let bump = smoothstep(z.0 - 60.0, z.0 + 520.0, s) * (1.0 - smoothstep(end - 520.0, end + 60.0, s));
+            if s > z.0 - 60.0 && s < end + 60.0 {
+                w.side = (w.x + dir * reach * bump).clamp(-SIDE + 80.0, SIDE - 80.0);
+            }
+        }
+    }
+    ways
+}
+
+fn ground(l: &Level, noise: Noise, w: &Way, mix: &[f32; 6], x: f32, s: f32) -> f32 {
+    let n = |k: u32| Noise(noise.0.wrapping_add(k * 7919));
+    let [mount, hill, sea, _, city, _] = *mix;
+    let warp = n(1).at(x / 190.0, s / 190.0) * 45.0;
+    let ridge = n(2).ridged((x + warp) / 520.0, (s - warp) / 520.0, 5);
+    let hills = 0.5 + 0.5 * n(3).fbm(x / 260.0, s / 260.0, 4);
+    let mut peak = (110.0 + 400.0 * ridge) * l.height;
+    if l.steps > 0.0 {
+        // Flat tops and sheer steps
+        let step = 62.0;
+        let f = (peak / step).fract();
+        peak = lerp(peak, ((peak / step).floor() + smoothstep(0.62, 1.0, f)) * step, l.steps * 0.93);
+    }
+    let far = smoothstep(870.0, 1700.0, x.abs());
+    let mount = mount.max(far * 0.75 * (1.0 - sea * 0.75));
+    let mut land = 12.0 + hills * hill * 62.0 + mount * peak * (1.0 + 0.45 * far);
+    land = lerp(land, 11.0, city * (1.0 - smoothstep(820.0, 1050.0, x.abs())));
+    // Islands stand in the sea
+    let isle = (n(4).fbm(x / 230.0, s / 230.0, 4) - 0.12).max(0.0);
+    land = lerp(land, -24.0 + isle * 420.0 + far * 60.0 * hills, sea);
+
+    let rough = n(5).fbm(x / 60.0, s / 60.0, 3);
+    let bank = lerp(95.0, 55.0, l.steps) * (1.0 + 0.35 * rough);
+    let main = (x - w.x).abs() - w.half;
+    // The side canyon is a little narrower
+    let side = (x - w.side).abs() - w.half * 0.85;
+    let wall = smoothstep(0.0, 1.0, main.min(side) / bank);
+    let floor = lerp(10.0 + rough * 4.0, -16.0, sea);
+    let mut h = lerp(floor, land, wall) + rough * 5.0 * wall * (1.0 - city);
+    let river = 1.0 - smoothstep(w.river_half, w.river_half + 20.0, (x - w.river).abs() + rough * 3.0);
+    h = lerp(h, h.min(-8.0), river);
+    debug_assert!(h.is_finite() && CEILING > 0.0);
+    h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn map(level: usize, seed: u64) -> Map {
+        Map::build(level, seed, &AtomicU32::new(0))
+    }
+
+    #[test]
+    fn every_map_has_a_way_through() {
+        std::thread::scope(|t| {
+            for level in 0..4 {
+                t.spawn(move || {
+                    for seed in 0..12 {
+                        map(level, seed).check().unwrap_or_else(|e| panic!("level {level} seed {seed}: {e}"));
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn every_map_has_all_landscapes() {
+        for level in 0..4 {
+            let m = map(level, 5);
+            for z in ZONES {
+                assert!(m.zones.iter().any(|a| a.1 == z && a.0 < m.length), "level {level} lacks {z:?}");
+            }
+            let count = |f: &dyn Fn(Model) -> bool| m.objects.iter().flatten().filter(|o| f(o.model)).count();
+            assert!(count(&|k| matches!(k, Model::Tree | Model::Pine | Model::Palm | Model::Cactus)) > 1000);
+            assert!(count(&|k| matches!(k, Model::Tower | Model::Needle | Model::Saucer | Model::Dome)) > 20);
+            // The river never stops
+            for r in 0..(m.length / 20.0) as usize {
+                let s = r as f32 * 20.0;
+                assert!(m.height(m.way(s).river, s) < 0.0, "level {level}: dry river at {s}");
+            }
+            // Some mountains are higher than anyone can fly
+            assert!((0..m.rows * m.xs.len()).any(|i| m.heights[i] > CEILING && m.xs[i % m.xs.len()].abs() < SIDE));
+        }
+    }
+
+    #[test]
+    fn canyons_are_wide_in_some_places_only() {
+        for level in 0..4 {
+            let (mut wide, mut all) = (0, 0);
+            for seed in 0..6 {
+                let m = map(level, seed);
+                for (i, z) in m.zones.iter().enumerate().filter(|(_, z)| z.1 == Zone::Canyon && z.0 < m.length) {
+                    let end = m.zones.get(i + 1).map_or(m.length, |n| n.0);
+                    for k in 0..20 {
+                        let w = m.way(lerp(z.0 + 200.0, end - 200.0, k as f32 / 20.0));
+                        all += 1;
+                        wide += (w.half > levels()[level].half * 1.5) as i32;
+                    }
+                }
+            }
+            let share = wide as f32 / all as f32;
+            println!("level {level}: {:.0} % of the canyons are wide", share * 100.0);
+            assert!((0.12..0.5).contains(&share), "level {level}: {share}");
+        }
+    }
+
+    #[test]
+    fn cities_are_guarded_and_ships_leave_the_way_free() {
+        for level in 0..4 {
+            let mut ships = 0;
+            for seed in 0..6 {
+                let m = map(level, seed);
+                for (from, to) in m.cities() {
+                    let n = m.foes.iter().filter(|(k, p)| *k == Foe::Launcher && -p.z > from && -p.z < to + 60.0).count();
+                    assert!(n > 0, "level {level} seed {seed}: city at {from} has no launcher");
+                }
+                for p in &m.ships {
+                    ships += 1;
+                    let w = m.way(-p.z);
+                    assert!((p.x - w.x).abs() > SHIP.x + 25.0);
+                }
+            }
+            assert!(ships >= 6, "level {level}: only {ships} ships on six maps");
+        }
+    }
+
+    #[test]
+    fn same_seed_gives_same_map() {
+        let (a, b, c) = (map(1, 9), map(1, 9), map(1, 10));
+        assert_eq!(a.heights, b.heights);
+        assert_eq!(a.foes.len(), b.foes.len());
+        assert_ne!(a.heights, c.heights);
+    }
+}

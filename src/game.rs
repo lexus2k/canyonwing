@@ -1,0 +1,1319 @@
+//! The flight itself: steering, weapons, enemies, damage, effects. Knows nothing of
+//! windows or drawing, so tests can fly a whole level.
+
+use crate::level::{CEILING, Level, hex, levels};
+use crate::map::{Foe, Gift, Map, SHIP, SHIP_SPEED, SIDE, VIEW};
+use crate::mesh::Model;
+use crate::render::{Camera, Frame, Instance, Puff};
+use crate::sound::Sfx;
+use crate::util::{Rng, lerp, smoothstep};
+use glam::{EulerRot, Quat, Vec3, Vec4, vec3};
+use std::sync::Arc;
+
+const BULLET_SPEED: f32 = 620.0;
+const RELOAD: f32 = 0.085;
+/// Seconds until the pulse is ready again, and how far it reaches.
+const PULSE_TIME: f32 = 9.0;
+const PULSE_RANGE: f32 = 190.0;
+/// Steepest heading: metres sideways per metre forward. About 36 degrees.
+const MAX_HEADING: f32 = 0.72;
+/// How fast a held key changes the heading, per second.
+const TURN_RATE: f32 = 1.35;
+const LOCK_RANGE: f32 = 900.0;
+/// Pauses after a crash before the next fighter starts.
+const WRECK_TIME: f32 = 2.6;
+
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Input {
+    /// -1 left, 1 right.
+    pub turn: f32,
+    /// -1 down, 1 up.
+    pub climb: f32,
+    /// -1 brake, 1 boost.
+    pub speed: f32,
+    pub gun: bool,
+    /// True only in the step in which the key went down.
+    pub missile: bool,
+    /// Clears the sky of enemy missiles and shots; also only for one step.
+    pub pulse: bool,
+}
+
+pub struct Player {
+    pub pos: Vec3,
+    pub vel: Vec3,
+    pub roll: f32,
+    pub shield: f32,
+    pub lives: u32,
+    pub missiles: u32,
+    pub boost: f32,
+    /// Seconds without damage from shots after a restart.
+    pub safe: f32,
+    pub since_hit: f32,
+    /// 1 is ready.
+    pub pulse: f32,
+    reload: f32,
+    gun_side: f32,
+    regrow: f32,
+    /// How hard it turns now, -1 to 1; follows the keys softly.
+    turning: f32,
+}
+
+impl Player {
+    /// Sideways metres per metre forward. Stays when the keys are released.
+    pub fn heading(&self) -> f32 {
+        self.vel.x / -self.vel.z.min(-1.0)
+    }
+}
+
+pub struct Enemy {
+    pub kind: Foe,
+    pub pos: Vec3,
+    pub vel: Vec3,
+    pub hp: f32,
+    pub flash: f32,
+    home: Vec3,
+    age: f32,
+    reload: f32,
+    phase: f32,
+}
+
+struct Shot {
+    pos: Vec3,
+    vel: Vec3,
+    life: f32,
+    ours: bool,
+}
+
+struct Missile {
+    pos: Vec3,
+    vel: Vec3,
+    target: Option<u64>,
+    life: f32,
+    smoke: f32,
+}
+
+/// A homing missile of the enemy.
+struct Seeker {
+    pos: Vec3,
+    vel: Vec3,
+    life: f32,
+    smoke: f32,
+}
+
+struct Particle {
+    pos: Vec3,
+    vel: Vec3,
+    life: f32,
+    span: f32,
+    size: (f32, f32),
+    color: Vec4,
+    kind: f32,
+    turn: f32,
+    drag: f32,
+    fall: f32,
+}
+
+struct Shard {
+    pos: Vec3,
+    vel: Vec3,
+    turn: Quat,
+    spin: Vec3,
+    life: f32,
+    size: f32,
+    color: Vec3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Phase {
+    Flying,
+    /// Seconds since the crash.
+    Wrecked(f32),
+    /// Through the gate: seconds since then.
+    Won(f32),
+    Lost,
+}
+
+pub struct Game {
+    pub map: Arc<Map>,
+    pub level: &'static Level,
+    pub player: Player,
+    pub phase: Phase,
+    pub score: u32,
+    pub kills: u32,
+    pub time: f32,
+    pub enemies: Vec<(u64, Enemy)>,
+    /// Shown for a moment: text and seconds left.
+    pub message: (String, f32),
+    /// The enemy the next missile will follow.
+    pub lock: Option<u64>,
+    /// Sounds since the last picture.
+    pub sounds: Vec<Sfx>,
+    pub autopilot: bool,
+    /// For the view behind the menu: nothing attacks.
+    pub peaceful: bool,
+    shots: Vec<Shot>,
+    missiles: Vec<Missile>,
+    seekers: Vec<Seeker>,
+    alarm: f32,
+    particles: Vec<Particle>,
+    shards: Vec<Shard>,
+    clouds: Vec<(Vec3, f32, f32)>,
+    gifts: Vec<(Gift, Vec3, bool)>,
+    next_foe: usize,
+    next_ship: usize,
+    next_id: u64,
+    rng: Rng,
+    shake: f32,
+    hurt: f32,
+    white: f32,
+    camera: Camera,
+    /// Heading of the camera, a little behind that of the fighter.
+    camera_heading: f32,
+}
+
+impl Game {
+    pub fn new(map: Arc<Map>) -> Game {
+        let level = &levels()[map.level];
+        let mut rng = Rng::new(map.seed ^ 0xabc);
+        let clouds = (0..(map.length / 60.0) as usize)
+            .map(|i| {
+                let side = rng.range(-1500.0, 1500.0);
+                (vec3(side, rng.range(CEILING + 170.0, CEILING + 330.0), -(i as f32 * 90.0)), rng.range(0.8, 2.0), rng.range(0.0, 6.28))
+            })
+            .collect();
+        let gifts = map.gifts.iter().map(|&(g, p)| (g, p, false)).collect();
+        let player = Player {
+            pos: vec3(map.way(0.0).x, 75.0, 0.0),
+            vel: vec3(0.0, 0.0, -level.speed),
+            roll: 0.0,
+            shield: 100.0,
+            lives: 3,
+            missiles: level.missiles,
+            boost: 0.0,
+            safe: 3.0,
+            since_hit: 0.0,
+            pulse: 1.0,
+            reload: 0.0,
+            gun_side: 1.0,
+            regrow: 0.0,
+            turning: 0.0,
+        };
+        let mut g = Game {
+            level,
+            player,
+            phase: Phase::Flying,
+            score: 0,
+            kills: 0,
+            time: 0.0,
+            enemies: vec![],
+            message: (level.name.to_uppercase(), 3.0),
+            lock: None,
+            sounds: vec![],
+            autopilot: false,
+            peaceful: false,
+            shots: vec![],
+            missiles: vec![],
+            seekers: vec![],
+            alarm: 0.0,
+            particles: vec![],
+            shards: vec![],
+            clouds,
+            gifts,
+            next_foe: 0,
+            next_ship: 0,
+            next_id: 1,
+            rng,
+            shake: 0.0,
+            hurt: 0.0,
+            white: 0.0,
+            camera: Camera { eye: Vec3::ZERO, look: Vec3::NEG_Z, up: Vec3::Y, fov: 60.0 },
+            camera_heading: 0.0,
+            map,
+        };
+        g.place_camera(1.0);
+        g
+    }
+
+    /// Distance flown.
+    pub fn distance(&self) -> f32 {
+        -self.player.pos.z
+    }
+
+    /// Moves everything to another place on the map, for pictures and tests.
+    pub fn jump(&mut self, s: f32) {
+        self.player.pos = vec3(self.map.way(s).x, 75.0, -s);
+        self.player.vel = vec3(0.0, 0.0, -self.level.speed);
+        self.player.safe = 3.0;
+        self.player.roll = 0.0;
+        self.player.turning = 0.0;
+        self.next_foe = self.map.foes.partition_point(|f| -f.1.z < s + 200.0);
+        self.next_ship = self.map.ships.partition_point(|p| -p.z < s + 200.0);
+        self.enemies.clear();
+        self.seekers.clear();
+        self.shots.clear();
+        self.missiles.clear();
+        self.place_camera(1.0);
+    }
+
+    /// Steers along the canyon.
+    pub fn pilot(&self) -> Input {
+        let p = &self.player;
+        let s = self.distance();
+        let ahead = self.map.way(s + 95.0).x;
+        let want = (ahead - p.pos.x) / 95.0;
+        let turn = ((want - p.heading()) * 7.0).clamp(-1.0, 1.0);
+        let height = 62.0 + 16.0 * (s / 370.0).sin();
+        let climb = ((height - p.pos.y) * 0.05).clamp(-1.0, 1.0);
+        let target = self.enemies.iter().any(|(_, e)| {
+            let d = e.pos - p.pos;
+            d.z < -30.0 && d.z > -500.0 && d.truncate().length() < -d.z * 0.12 + 6.0
+        });
+        Input { turn, climb, speed: 0.0, gun: target, missile: self.lock.is_some() && !self.peaceful && (self.time * 0.5).fract() < 0.01, pulse: self.threat().is_some_and(|d| d < 130.0) }
+    }
+
+    pub fn update(&mut self, dt: f32, input: Input) {
+        // Small steps keep fast things from passing through thin ones
+        let steps = (dt / 0.012).ceil().max(1.0) as usize;
+        for i in 0..steps {
+            let mut now = if self.autopilot { self.pilot() } else { input };
+            now.missile &= i == 0;
+            now.pulse &= i == 0;
+            self.step(dt / steps as f32, now);
+        }
+    }
+
+    fn step(&mut self, dt: f32, input: Input) {
+        self.time += dt;
+        self.message.1 -= dt;
+        self.shake *= (-3.5 * dt).exp();
+        self.hurt *= (-2.5 * dt).exp();
+        self.white *= (-3.0 * dt).exp();
+        match self.phase {
+            Phase::Flying => self.fly(dt, input),
+            Phase::Won(t) => {
+                self.phase = Phase::Won(t + dt);
+                let auto = Input { speed: 1.0, gun: false, missile: false, pulse: false, climb: 0.25, ..self.pilot() };
+                self.steer(dt, auto);
+            }
+            Phase::Wrecked(t) if t + dt > WRECK_TIME => {
+                self.player.lives -= 1;
+                if self.player.lives == 0 {
+                    self.phase = Phase::Lost;
+                } else {
+                    self.phase = Phase::Flying;
+                    self.player.shield = 100.0;
+                    self.player.missiles = self.player.missiles.max(3);
+                    let s = (self.distance() - 120.0).max(0.0);
+                    self.jump(s);
+                    self.white = 0.8;
+                    self.say("NEW FIGHTER");
+                }
+            }
+            Phase::Wrecked(t) => {
+                self.phase = Phase::Wrecked(t + dt);
+                if self.rng.chance(dt * 14.0) {
+                    let p = self.player.pos + self.rng.dir() * 4.0;
+                    self.puff_smoke(p, Vec3::Y * 9.0, 5.0, 1.8, 0.14);
+                }
+            }
+            Phase::Lost => {}
+        }
+        self.move_enemies(dt);
+        self.move_shots(dt);
+        self.move_missiles(dt);
+        self.move_seekers(dt);
+        self.move_effects(dt);
+        self.place_camera(dt);
+    }
+
+    fn say(&mut self, s: &str) {
+        self.message = (s.into(), 1.6);
+    }
+
+    fn steer(&mut self, dt: f32, input: Input) {
+        let p = &mut self.player;
+        p.boost += (input.speed.max(0.0) - p.boost) * (1.0 - (-3.0 * dt).exp());
+        // The keys change the heading; without keys it stays as it is
+        p.turning += (input.turn - p.turning) * (1.0 - (-11.0 * dt).exp());
+        let heading = (p.heading() + p.turning * TURN_RATE * dt).clamp(-MAX_HEADING, MAX_HEADING);
+        let want = self.level.speed * (1.0 + 0.55 * input.speed.max(0.0) - 0.35 * (-input.speed).max(0.0));
+        p.vel.z += (-want - p.vel.z) * (1.0 - (-1.8 * dt).exp());
+        p.vel.x = heading * -p.vel.z;
+        let side = p.vel.z.abs().max(60.0) * MAX_HEADING;
+        let ease = 1.0 - (-5.0 * dt).exp();
+        p.vel.y += (input.climb * side * 0.72 - p.vel.y) * ease;
+        // The air gets thin below the ceiling and at the sides of the map
+        p.vel.y = p.vel.y.min((CEILING - p.pos.y) * 2.2);
+        p.vel.x = p.vel.x.clamp((-SIDE - p.pos.x) * 1.6, (SIDE - p.pos.x) * 1.6);
+        p.pos += p.vel * dt;
+        let roll = -p.turning * 0.95;
+        p.roll += (roll - p.roll) * (1.0 - (-7.0 * dt).exp());
+    }
+
+    pub fn attitude(&self) -> Quat {
+        let v = self.player.vel;
+        Quat::from_euler(EulerRot::YXZ, -(v.x / -v.z).atan(), (v.y / -v.z).atan() * 0.85, self.player.roll)
+    }
+
+    fn fly(&mut self, dt: f32, input: Input) {
+        self.steer(dt, input);
+        let turn = self.attitude();
+        let p = &mut self.player;
+        p.safe -= dt;
+        p.since_hit += dt;
+        p.reload -= dt;
+        if p.since_hit > 6.0 {
+            p.shield = (p.shield + 4.0 * dt).min(100.0);
+        }
+        p.regrow += dt;
+        if p.regrow > 9.0 {
+            p.regrow = 0.0;
+            p.missiles = (p.missiles + 1).min(self.level.missiles);
+        }
+
+        // Exhaust and wing tips
+        let (pos, vel, boost) = (p.pos, p.vel, p.boost);
+        if self.rng.chance(dt * 60.0) {
+            for x in [-1.95, 1.95] {
+                let at = pos + turn * vec3(x, 0.1, 8.0);
+                let color = Vec4::new(0.3, 0.75, 1.0, 0.22 + 0.3 * boost);
+                self.particles.push(Particle { pos: at, vel: vel * 0.55, life: 0.4, span: 0.4, size: (1.0, 0.3), color, kind: 0.0, turn: 0.0, drag: 0.0, fall: 0.0 });
+            }
+            if self.player.turning.abs() > 0.6 || boost > 0.5 {
+                for x in [-7.1, 7.1] {
+                    let at = pos + turn * vec3(x, -0.3, 5.0);
+                    self.particles.push(Particle { pos: at, vel: Vec3::ZERO, life: 0.55, span: 0.55, size: (0.32, 0.1), color: Vec4::new(0.8, 0.9, 1.0, 0.45), kind: 0.0, turn: 0.0, drag: 0.0, fall: 0.0 });
+                }
+            }
+        }
+
+        let s = self.distance();
+        if self.map.cities().iter().any(|c| s >= c.0 - 600.0 && s + vel.z * dt < c.0 - 600.0) && !self.peaceful {
+            self.message = ("CITY DEFENSES AHEAD".into(), 2.6);
+            self.sounds.push(Sfx::Alarm);
+        }
+        let full = self.player.pulse >= 1.0;
+        self.player.pulse = (self.player.pulse + dt / PULSE_TIME).min(1.0);
+        if full && (input.pulse || self.level.auto_pulse && self.threat().is_some_and(|d| d < 110.0)) {
+            self.pulse();
+        }
+
+        self.lock = self.find_target();
+        if input.gun && self.player.reload <= 0.0 {
+            self.player.reload = RELOAD;
+            self.player.gun_side *= -1.0;
+            let at = pos + turn * vec3(4.4 * self.player.gun_side, -0.35, -2.5);
+            let aim = self.aim(at, turn);
+            self.shots.push(Shot { pos: at, vel: aim * BULLET_SPEED + vec3(0.0, 0.0, vel.z), life: 1.5, ours: true });
+            self.flash(at, 1.6, vec3(0.5, 0.9, 1.0));
+            self.sounds.push(Sfx::Gun);
+        }
+        if input.missile {
+            if self.player.missiles > 0 {
+                self.player.missiles -= 1;
+                self.player.gun_side *= -1.0;
+                let at = pos + turn * vec3(3.0 * self.player.gun_side, -1.0, 0.0);
+                self.missiles.push(Missile { pos: at, vel: vel + turn * vec3(self.player.gun_side * 12.0, -10.0, -60.0), target: self.lock, life: 4.0, smoke: 0.0 });
+                self.sounds.push(Sfx::Launch);
+            } else {
+                self.say("NO MISSILES");
+                self.sounds.push(Sfx::Empty);
+            }
+        }
+
+        for i in 0..self.gifts.len() {
+            let (kind, at, taken) = self.gifts[i];
+            if taken || (at.z - pos.z).abs() > 6.0 || at.distance(pos) > 13.0 {
+                continue;
+            }
+            self.gifts[i].2 = true;
+            self.sounds.push(Sfx::Gift);
+            match kind {
+                Gift::Shield => {
+                    self.player.shield = (self.player.shield + 40.0).min(100.0);
+                    self.say("SHIELD +40");
+                }
+                Gift::Missiles => {
+                    self.player.missiles = (self.player.missiles + 3).min(self.level.missiles + 4);
+                    self.say("MISSILES +3");
+                }
+                Gift::Points => self.say("+250"),
+            }
+            self.score += 250;
+            let color = gift_color(kind);
+            for _ in 0..26 {
+                let d = self.rng.dir();
+                self.particles.push(Particle {
+                    pos: at + d * 6.0,
+                    vel: d * 30.0 + vel * 0.8,
+                    life: 0.6,
+                    span: 0.6,
+                    size: (1.4, 0.2),
+                    color: color.extend(0.9),
+                    kind: 0.0,
+                    turn: 0.0,
+                    drag: 1.0,
+                    fall: 0.0,
+                });
+            }
+        }
+
+        if self.crashed(turn) {
+            self.wreck();
+        } else if self.distance() > self.map.length {
+            self.phase = Phase::Won(0.0);
+            self.score += 1000 * self.player.lives + self.player.shield as u32 * 10;
+            self.sounds.push(Sfx::Win);
+            self.message = ("LEVEL COMPLETE".into(), 5.0);
+            self.white = 0.7;
+        }
+    }
+
+    /// Burns every enemy missile and shot around the fighter, and mines too.
+    fn pulse(&mut self) {
+        let p = self.player.pos;
+        self.player.pulse = 0.0;
+        self.sounds.push(Sfx::Pulse);
+        self.shake += 0.4;
+        for (size, life) in [(PULSE_RANGE, 0.55), (PULSE_RANGE * 0.6, 0.7)] {
+            let color = Vec4::new(0.35, 0.9, 1.3, 1.0);
+            self.particles.push(Particle { pos: p, vel: self.player.vel, life, span: life, size: (4.0, size), color, kind: 2.0, turn: 0.0, drag: 0.0, fall: 0.0 });
+        }
+        let near = |x: Vec3| x.distance(p) < PULSE_RANGE;
+        self.shots.retain(|s| s.ours || !near(s.pos));
+        let gone: Vec<Vec3> = self.seekers.iter().map(|s| s.pos).filter(|&x| near(x)).collect();
+        self.seekers.retain(|s| !near(s.pos));
+        for at in gone {
+            self.score += 50;
+            self.explode(at, 0.7);
+        }
+        let mines: Vec<u64> = self.enemies.iter().filter(|(_, e)| e.kind == Foe::Mine && near(e.pos)).map(|e| e.0).collect();
+        mines.into_iter().for_each(|id| self.destroy(id, true));
+    }
+
+    /// Distance of the nearest missile that is still coming closer.
+    pub fn threat(&self) -> Option<f32> {
+        let p = self.player.pos;
+        self.seekers.iter().filter(|s| s.pos.z < p.z).map(|s| s.pos.distance(p)).min_by(f32::total_cmp)
+    }
+
+    fn move_seekers(&mut self, dt: f32) {
+        let (p, v) = (self.player.pos, self.player.vel);
+        let flying = self.phase == Phase::Flying;
+        self.alarm -= dt;
+        if self.threat().is_some() && flying && self.alarm <= 0.0 {
+            self.alarm = 0.45;
+            self.sounds.push(Sfx::Alarm);
+        }
+        let mut seekers = std::mem::take(&mut self.seekers);
+        seekers.retain_mut(|s| {
+            s.life -= dt;
+            let from = s.pos;
+            let speed = (s.vel.length() + 70.0 * dt).min(self.level.speed * 0.6 + 75.0);
+            // Turns slowly, so a sharp turn at the right time shakes it off
+            if s.pos.z < p.z - 12.0 && flying {
+                let t = s.pos.distance(p) / (speed - v.z);
+                let want = (p + v * t * 0.8 - s.pos).normalize();
+                s.vel = s.vel.normalize().lerp(want, 1.0 - (-2.4 * dt).exp());
+            } else {
+                s.life = s.life.min(0.7);
+            }
+            s.vel = s.vel.normalize() * speed;
+            s.pos += s.vel * dt;
+            s.smoke -= dt;
+            if s.smoke <= 0.0 {
+                s.smoke = 0.03;
+                let back = s.pos - s.vel.normalize() * 3.5;
+                self.puff_smoke(back, Vec3::ZERO, 1.0, 0.9, 0.5);
+                self.particles.push(Particle { pos: back, vel: s.vel, life: 0.15, span: 0.15, size: (4.0, 1.5), color: Vec4::new(1.6, 0.35, 0.6, 1.0), kind: 0.0, turn: 0.0, drag: 0.0, fall: 0.0 });
+            }
+            // Both move: measured in the view of the fighter
+            if flying && to_segment(p, from + v * dt, s.pos) < 5.0 {
+                self.explode(s.pos, 0.8);
+                self.damage(self.level.enemy_damage * 2.2);
+                return false;
+            }
+            if s.life <= 0.0 || s.pos.y < self.map.surface(s.pos.x, -s.pos.z) || self.map.hits_object(s.pos, 0.3) {
+                self.explode(s.pos, 0.7);
+                return false;
+            }
+            true
+        });
+        seekers.append(&mut self.seekers);
+        self.seekers = seekers;
+    }
+
+    /// Nose, tail and wing tips against ground, water, buildings and trees.
+    fn crashed(&self, turn: Quat) -> bool {
+        [vec3(0.0, -0.4, -7.5), vec3(0.0, -0.6, 5.0), vec3(-6.2, -0.3, 3.5), vec3(6.2, -0.3, 3.5)].iter().any(|&c| {
+            let p = self.player.pos + turn * c;
+            p.y < self.map.surface(p.x, -p.z) + 0.3 || self.map.hits_object(p, 0.4) || self.enemies.iter().any(|(_, e)| e.kind == Foe::Cruiser && e.gap(p) < 0.5)
+        })
+    }
+
+    fn wreck(&mut self) {
+        let p = self.player.pos;
+        self.phase = Phase::Wrecked(0.0);
+        self.player.shield = 0.0;
+        self.lock = None;
+        self.explode(p, 1.9);
+        for k in 0..26 {
+            let d = self.rng.dir();
+            let color = hex([0xe9edf4, 0xf0592a, 0x8f9bb0][k % 3]);
+            self.shards.push(Shard {
+                pos: p + d * 2.0,
+                vel: (d + Vec3::Y * 0.7) * self.rng.range(14.0, 46.0) + self.player.vel * 0.22,
+                turn: Quat::IDENTITY,
+                spin: self.rng.dir() * 9.0,
+                life: 3.5,
+                size: self.rng.range(0.8, 2.4),
+                color,
+            });
+        }
+        self.player.vel = vec3(0.0, 0.0, -1.0);
+        self.shake = 2.4;
+        self.white = 0.35;
+        self.message = (if self.player.lives > 1 { "FIGHTER LOST" } else { "GAME OVER" }.into(), 2.4);
+    }
+
+    fn damage(&mut self, amount: f32) {
+        if self.phase != Phase::Flying || self.player.safe > 0.0 || self.peaceful {
+            return;
+        }
+        self.player.shield -= amount;
+        self.player.since_hit = 0.0;
+        self.hurt = 1.0;
+        self.shake += 0.7;
+        self.sounds.push(Sfx::Hit);
+        if self.player.shield <= 0.0 {
+            self.wreck();
+        }
+    }
+
+    /// Where the nose points, bent a little towards an enemy close to the line of fire.
+    fn aim(&self, from: Vec3, turn: Quat) -> Vec3 {
+        let nose = turn * Vec3::NEG_Z;
+        let speed = BULLET_SPEED;
+        let missiles = self.seekers.iter().map(|s| (s.pos, s.vel));
+        self.enemies
+            .iter()
+            .map(|(_, e)| (e.pos, e.vel))
+            .chain(missiles)
+            .filter_map(|(pos, vel)| {
+                let t = pos.distance(from) / (speed - self.player.vel.z);
+                // The shot also moves forward with the fighter
+                let d = (pos + vel * t - from - vec3(0.0, 0.0, self.player.vel.z) * t).normalize();
+                let near = d.dot(nose);
+                let far = pos.distance(from);
+                // Near enemies count more than far ones that are better in line
+                (near > 0.985 && pos.z < from.z - 15.0 && far < 900.0).then_some((near - far * 0.00002, d))
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .map_or(nose, |x| x.1)
+    }
+
+    fn find_target(&self) -> Option<u64> {
+        let p = self.player.pos;
+        let nose = self.attitude() * Vec3::NEG_Z;
+        self.enemies
+            .iter()
+            .filter_map(|(id, e)| {
+                let d = e.pos - p;
+                let far = d.length();
+                let c = d.dot(nose) / far;
+                (e.kind != Foe::Mine && far < LOCK_RANGE && far > 25.0 && c > 0.9).then_some((c - far * 0.00006, *id))
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|x| x.1)
+    }
+
+    fn spawn(&mut self, kind: Foe, at: Vec3) {
+        if self.peaceful || matches!(self.phase, Phase::Won(_)) {
+            return;
+        }
+        let hp = [2.0, 4.0, 5.0, 1.0, 8.0, self.level.ship_hp][kind as usize];
+        let phase = self.rng.range(0.0, 6.28);
+        // Fighters come from above
+        let pos = if kind == Foe::Fighter { at + vec3(0.0, 160.0, 0.0) } else { at };
+        self.enemies.push((self.next_id, Enemy { kind, pos, vel: Vec3::ZERO, hp, flash: 0.0, home: at, age: 0.0, reload: self.rng.range(0.6, 1.0) * self.level.enemy_reload, phase }));
+        self.next_id += 1;
+    }
+
+    fn move_enemies(&mut self, dt: f32) {
+        while let Some(&(kind, at)) = self.map.foes.get(self.next_foe) {
+            // Mines and turrets stand there from afar; flyers appear closer
+            let reach = if matches!(kind, Foe::Fighter) { 520.0 } else { 1500.0 };
+            if -at.z - self.distance() > reach {
+                break;
+            }
+            self.next_foe += 1;
+            self.spawn(kind, at);
+        }
+        while let Some(&at) = self.map.ships.get(self.next_ship).filter(|p| -p.z - self.distance() < 2900.0) {
+            self.next_ship += 1;
+            self.spawn(Foe::Cruiser, at);
+        }
+
+        let (p, v) = (self.player.pos, self.player.vel);
+        let flying = self.phase == Phase::Flying;
+        let mut fire = vec![];
+        let mut launch = vec![];
+        let mut bumps = vec![];
+        for (id, e) in &mut self.enemies {
+            e.age += dt;
+            e.flash = (e.flash - dt * 7.0).max(0.0);
+            let old = e.pos;
+            match e.kind {
+                Foe::Drone => {
+                    let t = e.age * 0.9 + e.phase;
+                    // Drifts away slowly, so there is time to aim
+                    e.home.z -= dt * 25.0 * (smoothstep(700.0, 300.0, p.z - e.pos.z));
+                    e.pos = e.home + vec3(t.sin() * 17.0, (t * 1.6).sin() * 9.0, 0.0);
+                    e.pos.y = e.pos.y.max(self.map.surface(e.pos.x, -e.pos.z) + 12.0);
+                }
+                Foe::Fighter => {
+                    let t = e.age;
+                    // Stays ahead of the player and weaves; tired after a while
+                    let ahead = if t < 13.0 { 190.0 + 60.0 * (t * 0.6 + e.phase).sin() } else { 190.0 + (t - 13.0) * 90.0 };
+                    let s = -p.z + ahead;
+                    let w = self.map.way(s);
+                    let x = lerp(w.x, p.x, 0.4) + (t * 1.1 + e.phase).sin() * w.half * 0.55;
+                    let y = lerp(80.0, p.y, 0.6) + (t * 1.7 + e.phase).cos() * 16.0;
+                    let y = y.max(self.map.surface(x, s) + 14.0).max(self.map.surface(x, s + 40.0) + 14.0);
+                    let k = 1.0 - (-2.2 * dt).exp();
+                    e.pos += (vec3(x, y, -s) - e.pos) * k + vec3(0.0, 0.0, if flying { v.z * dt * (1.0 - k) } else { -90.0 * dt });
+                }
+                Foe::Turret | Foe::Launcher => {}
+                Foe::Cruiser => {
+                    e.home.z -= SHIP_SPEED * dt;
+                    e.pos = e.home + Vec3::Y * (e.age * 0.4 + e.phase).sin() * 2.5;
+                }
+                Foe::Mine => e.pos.y = e.home.y + (e.age * 1.3 + e.phase).sin() * 5.0,
+            }
+            if dt > 0.0 {
+                e.vel = (e.pos - old) / dt;
+            }
+            if !flying {
+                continue;
+            }
+            let d = p - e.pos;
+            let far = d.length();
+            if e.kind != Foe::Cruiser && far < radius(e.kind) + 4.0 {
+                bumps.push(*id);
+                continue;
+            }
+            e.reload -= dt;
+            if e.kind == Foe::Launcher {
+                if e.reload <= 0.0 && d.z > 170.0 && far < 850.0 {
+                    e.reload = self.level.enemy_reload * self.rng.range(1.6, 2.2);
+                    launch.push(e.pos + Vec3::Y * 13.0);
+                }
+                continue;
+            }
+            let ship = e.kind == Foe::Cruiser;
+            if e.kind != Foe::Mine && e.reload <= 0.0 && d.z > 70.0 && far < if ship { 800.0 } else { 620.0 } {
+                e.reload = self.level.enemy_reload * self.rng.range(0.8, 1.3) * if ship { 0.5 } else { 1.0 };
+                let t = far / (190.0 - v.z * 0.6);
+                let miss = self.rng.dir() * far * 0.022;
+                // Ships shoot from guns all along the hull
+                let gun = if ship { e.pos + vec3(12.0 * self.rng.sign(), 12.0, self.rng.range(-45.0, 40.0)) } else { e.pos };
+                fire.push((gun, (p + v * t + miss - gun) / t));
+            }
+        }
+        for (from, vel) in fire {
+            self.shots.push(Shot { pos: from + vel.normalize() * 4.0, vel, life: 4.0, ours: false });
+            self.flash(from, 4.0, vec3(1.0, 0.5, 0.2));
+            self.sounds.push(Sfx::EnemyGun);
+        }
+        for from in launch {
+            if self.seekers.len() <= self.map.level / 2 + 1 {
+                let to = (p - from).normalize();
+                self.seekers.push(Seeker { pos: from, vel: (to + Vec3::Y * 0.7).normalize() * 70.0, life: 9.0, smoke: 0.0 });
+                self.sounds.push(Sfx::Launch);
+                self.explode(from, 0.3);
+            }
+        }
+        for id in bumps {
+            self.destroy(id, false);
+            self.damage(35.0);
+        }
+        self.enemies.retain(|(_, e)| {
+            let long = if e.kind == Foe::Cruiser { SHIP.z } else { 0.0 };
+            e.pos.z < p.z + 40.0 + long && e.pos.z > p.z - 1700.0 - long * 20.0
+        });
+    }
+
+    fn hit(&mut self, id: u64, power: f32) {
+        let Some((_, e)) = self.enemies.iter_mut().find(|e| e.0 == id) else { return };
+        e.hp -= power;
+        e.flash = 1.0;
+        if e.hp <= 0.0 {
+            self.destroy(id, true);
+        }
+    }
+
+    fn destroy(&mut self, id: u64, scored: bool) {
+        let Some(i) = self.enemies.iter().position(|e| e.0 == id) else { return };
+        let (_, e) = self.enemies.swap_remove(i);
+        if scored {
+            self.kills += 1;
+            self.score += [100, 200, 300, 50, 400, 1500][e.kind as usize];
+        }
+        if e.kind == Foe::Cruiser {
+            for i in -4..=4 {
+                let at = e.pos + vec3(self.rng.range(-9.0, 9.0), self.rng.range(-5.0, 9.0), i as f32 * 17.0);
+                self.explode(at, 2.2);
+            }
+            for k in 0..40 {
+                let d = self.rng.dir();
+                let color = hex([0x565c78, 0xa8323c, 0x343850][k % 3]);
+                let pos = e.pos + d * SHIP * 0.8;
+                self.shards.push(Shard { pos, vel: d * 40.0 + Vec3::Y * 12.0, turn: Quat::IDENTITY, spin: d * 3.0, life: 4.0, size: self.rng.range(3.0, 9.0), color });
+            }
+            self.white = 0.3;
+            self.message = ("CRUISE SHIP DESTROYED  +1500".into(), 2.6);
+            return;
+        }
+        self.explode(e.pos, if e.kind == Foe::Mine { 1.5 } else { 1.1 });
+        for _ in 0..8 {
+            let d = self.rng.dir();
+            self.shards.push(Shard { pos: e.pos + d, vel: d * 28.0 + e.vel * 0.5 + Vec3::Y * 10.0, turn: Quat::IDENTITY, spin: d * 11.0, life: 1.8, size: 1.1, color: hex(0x59607a) });
+        }
+    }
+
+    fn move_shots(&mut self, dt: f32) {
+        let mut shots = std::mem::take(&mut self.shots);
+        shots.retain_mut(|s| {
+            let from = s.pos;
+            s.pos += s.vel * dt;
+            s.life -= dt;
+            if s.ours {
+                let struck = self.enemies.iter().find(|(_, e)| e.touched(from, s.pos, 1.2)).map(|e| e.0);
+                if let Some(i) = self.seekers.iter().position(|m| to_segment(m.pos, from, s.pos) < 4.5) {
+                    let at = self.seekers.swap_remove(i).pos;
+                    self.score += 50;
+                    self.explode(at, 0.8);
+                    return false;
+                }
+                if let Some(id) = struck {
+                    self.sparks(s.pos, vec3(0.6, 0.9, 1.0));
+                    self.sounds.push(Sfx::Strike);
+                    self.hit(id, 1.0);
+                    return false;
+                }
+            } else if self.phase == Phase::Flying && to_segment(self.player.pos, from, s.pos) < 3.6 {
+                self.sparks(s.pos, vec3(1.0, 0.6, 0.3));
+                self.damage(self.level.enemy_damage);
+                return false;
+            }
+            if s.pos.y < self.map.surface(s.pos.x, -s.pos.z) || self.map.hits_object(s.pos, 0.2) {
+                if s.ours {
+                    self.sparks(s.pos, vec3(1.0, 0.8, 0.5));
+                }
+                return false;
+            }
+            s.life > 0.0
+        });
+        shots.append(&mut self.shots);
+        self.shots = shots;
+    }
+
+    fn move_missiles(&mut self, dt: f32) {
+        let mut missiles = std::mem::take(&mut self.missiles);
+        missiles.retain_mut(|m| {
+            m.life -= dt;
+            let target = m.target.and_then(|id| self.enemies.iter().find(|e| e.0 == id)).map(|(_, e)| e.pos + e.vel * (e.pos.distance(m.pos) / 420.0));
+            let speed = m.vel.length() + 330.0 * dt;
+            let speed = speed.min(self.level.speed + 330.0);
+            let want = target.map_or(vec3(0.0, 0.0, -1.0), |t| (t - m.pos).normalize());
+            m.vel = m.vel.normalize().lerp(want, 1.0 - (-6.0 * dt).exp()).normalize() * speed;
+            let from = m.pos;
+            m.pos += m.vel * dt;
+            m.smoke -= dt;
+            if m.smoke <= 0.0 {
+                m.smoke = 0.016;
+                let back = m.pos - m.vel.normalize() * 2.4;
+                self.puff_smoke(back, Vec3::ZERO, 0.8, 0.8, 0.75);
+                self.particles.push(Particle { pos: back, vel: m.vel * 0.8, life: 0.12, span: 0.12, size: (1.8, 0.4), color: Vec4::new(1.0, 0.6, 0.2, 1.0), kind: 0.0, turn: 0.0, drag: 0.0, fall: 0.0 });
+            }
+            let near = self.enemies.iter().any(|(_, e)| e.touched(from, m.pos, 3.0));
+            let ground = m.pos.y < self.map.surface(m.pos.x, -m.pos.z) || self.map.hits_object(m.pos, 0.4);
+            if near || ground || m.life <= 0.0 {
+                self.explode(m.pos, 1.3);
+                let hit: Vec<u64> = self.enemies.iter().filter(|(_, e)| e.gap(m.pos) < 24.0).map(|e| e.0).collect();
+                hit.into_iter().for_each(|id| self.hit(id, 6.0));
+                return false;
+            }
+            true
+        });
+        missiles.append(&mut self.missiles);
+        self.missiles = missiles;
+    }
+
+    fn flash(&mut self, pos: Vec3, size: f32, color: Vec3) {
+        let vel = self.player.vel;
+        self.particles.push(Particle { pos, vel, life: 0.07, span: 0.07, size: (size, size * 0.4), color: color.extend(1.0), kind: 0.0, turn: 0.0, drag: 0.0, fall: 0.0 });
+    }
+
+    fn sparks(&mut self, pos: Vec3, color: Vec3) {
+        for _ in 0..7 {
+            let vel = self.rng.dir() * self.rng.range(10.0, 34.0);
+            self.particles.push(Particle { pos, vel, life: 0.35, span: 0.35, size: (0.8, 0.1), color: (color * 1.6).extend(1.0), kind: 0.0, turn: 0.0, drag: 2.0, fall: 20.0 });
+        }
+    }
+
+    fn puff_smoke(&mut self, pos: Vec3, vel: Vec3, size: f32, life: f32, shade: f32) {
+        let turn = self.rng.range(0.0, 6.28);
+        let color = Vec3::splat(shade).extend(0.8);
+        self.particles.push(Particle { pos, vel, life, span: life, size: (size, size * 2.6), color, kind: 1.0, turn, drag: 1.0, fall: 0.0 });
+    }
+
+    fn explode(&mut self, pos: Vec3, size: f32) {
+        let far = pos.distance(self.player.pos);
+        self.sounds.push(Sfx::Blast((1.0 - far / 900.0).clamp(0.1, 1.0) * size.min(1.6)));
+        self.shake += (1.0 - far / 160.0).max(0.0) * size * 0.6;
+        self.particles.push(Particle { pos, vel: Vec3::ZERO, life: 0.35, span: 0.35, size: (26.0 * size, 10.0 * size), color: Vec4::new(1.0, 0.75, 0.4, 1.2), kind: 0.0, turn: 0.0, drag: 0.0, fall: 0.0 });
+        self.particles.push(Particle { pos, vel: Vec3::ZERO, life: 0.6, span: 0.6, size: (3.0, 34.0 * size), color: Vec4::new(1.0, 0.8, 0.6, 0.8), kind: 2.0, turn: 0.0, drag: 0.0, fall: 0.0 });
+        for i in 0..(24.0 * size) as usize {
+            let d = self.rng.dir();
+            let speed = self.rng.range(6.0, 26.0) * size;
+            let life = self.rng.range(0.7, 1.5);
+            // Fire first, soot around it
+            let color = [vec3(2.6, 1.5, 0.35), vec3(2.2, 0.75, 0.15), vec3(0.16, 0.14, 0.16)][i % 3];
+            let turn = self.rng.range(0.0, 6.28);
+            let life = if i % 3 == 2 { life * 1.6 } else { life };
+            self.particles.push(Particle { pos: pos + d * 2.0 * size, vel: d * speed + Vec3::Y * 5.0, life, span: life, size: (2.6 * size, 5.5 * size), color: color.extend(1.0), kind: 1.0, turn, drag: 2.2, fall: -4.0 });
+        }
+        for _ in 0..(22.0 * size) as usize {
+            let vel = self.rng.dir() * self.rng.range(30.0, 90.0) * size.sqrt();
+            let life = self.rng.range(0.4, 1.0);
+            self.particles.push(Particle { pos, vel, life, span: life, size: (1.3, 0.2), color: Vec4::new(2.0, 1.1, 0.4, 1.0), kind: 0.0, turn: 0.0, drag: 1.2, fall: 30.0 });
+        }
+    }
+
+    fn move_effects(&mut self, dt: f32) {
+        self.particles.retain_mut(|p| {
+            p.life -= dt;
+            p.vel *= (-p.drag * dt).exp();
+            p.vel.y -= p.fall * dt;
+            p.pos += p.vel * dt;
+            p.life > 0.0
+        });
+        let extra = self.particles.len().saturating_sub(3000);
+        self.particles.drain(..extra);
+        let map = &self.map;
+        self.shards.retain_mut(|s| {
+            s.life -= dt;
+            s.vel.y -= 32.0 * dt;
+            s.pos += s.vel * dt;
+            s.turn = (Quat::from_scaled_axis(s.spin * dt) * s.turn).normalize();
+            let low = map.surface(s.pos.x, -s.pos.z) + 0.3;
+            if s.pos.y < low {
+                s.pos.y = low;
+                s.vel = vec3(s.vel.x * 0.6, s.vel.y.abs() * 0.35, s.vel.z * 0.6);
+                s.spin *= 0.6;
+            }
+            s.life > 0.0
+        });
+    }
+
+    fn place_camera(&mut self, dt: f32) {
+        let p = &self.player;
+        let ease = |k: f32| if dt >= 1.0 { 1.0 } else { 1.0 - (-k * dt).exp() };
+        let old = self.camera;
+        self.camera_heading += (p.heading() - self.camera_heading) * ease(4.5);
+        let a = self.camera_heading.atan() * 0.9;
+        let ahead = vec3(a.sin(), 0.0, -a.cos());
+        let (eye, look) = match self.phase {
+            Phase::Wrecked(t) => {
+                // Rises and looks back at the wreck
+                let a = t * 0.35;
+                (p.pos + vec3(a.sin() * 78.0, 30.0 + t * 7.0, a.cos() * 78.0), p.pos + Vec3::Y * 6.0)
+            }
+            Phase::Won(t) if t > 0.8 => (vec3(old.eye.x, old.eye.y, old.eye.z - 60.0 * dt.min(0.1)), p.pos),
+            _ => (
+                p.pos - ahead * (19.0 + p.boost * 4.5) + Vec3::Y * (5.2 - p.vel.y * 0.045),
+                p.pos + ahead * 60.0 + Vec3::Y * (2.6 + p.vel.y * 0.13),
+            ),
+        };
+        let k = ease(if matches!(self.phase, Phase::Wrecked(_)) { 2.5 } else { 11.0 });
+        // Forward motion is followed without delay, or the fighter would run away
+        let mut at = old.eye.lerp(eye, k);
+        if !matches!(self.phase, Phase::Wrecked(_)) {
+            (at.x, at.z) = (eye.x, eye.z);
+        }
+        at.y = at.y.max(self.map.surface(at.x, -at.z) + 2.5);
+        let look = if matches!(self.phase, Phase::Flying) { look } else { old.look.lerp(look, ease(6.0)) };
+        let shake = vec3((self.time * 61.0).sin(), (self.time * 73.0).cos(), 0.0) * self.shake.min(2.5) * 0.45;
+        let up = Quat::from_rotation_z(p.roll * 0.22) * Vec3::Y;
+        self.camera = Camera { eye: at + shake * dt.min(1.0) * 20.0, look: look + shake, up, fov: 60.0 + 15.0 * p.boost };
+    }
+
+    /// True if the ground ahead is close.
+    pub fn pull_up(&self) -> bool {
+        self.phase == Phase::Flying
+            && (1..=8).any(|i| {
+                let p = self.player.pos + self.player.vel * i as f32 * 0.14;
+                p.y < self.map.surface(p.x, -p.z) + 4.0 || self.map.hits_object(p, 5.0)
+            })
+    }
+
+    /// A point far along the line of fire.
+    pub fn sight(&self, far: f32) -> Vec3 {
+        self.player.pos + self.attitude() * Vec3::NEG_Z * far
+    }
+
+    pub fn frame(&self) -> Frame {
+        let s = self.distance();
+        let eye = self.camera.eye;
+        let mut models = vec![];
+        let p = &self.player;
+        let turn = self.attitude();
+        let one = Vec3::ONE;
+        let shown = matches!(self.phase, Phase::Flying | Phase::Won(_));
+        // Blinks while protected after a restart
+        if shown {
+            let flash = if p.safe > 0.0 && self.time > 3.5 && (self.time * 9.0).fract() < 0.4 { 0.5 } else { 0.0 };
+            models.push((Model::Fighter, Instance::new(p.pos, turn, one, one, flash)));
+            let flicker = 0.85 + 0.15 * (self.time * 57.0).sin() + 0.1 * (self.time * 91.0).sin();
+            for x in [-1.95, 1.95] {
+                let long = (0.8 + p.boost * 1.3 + (-p.vel.z / self.level.speed - 1.0).min(0.0)) * flicker;
+                models.push((Model::Flame, Instance::new(p.pos + turn * vec3(x, 0.1, 6.45), turn, vec3(0.95, 0.95, long.max(0.2)), vec3(0.35, 0.75, 1.0), 0.0)));
+            }
+        }
+        for (_, e) in &self.enemies {
+            let (model, q) = match e.kind {
+                Foe::Drone => (Model::Drone, Quat::from_rotation_z((e.age * 0.9 + e.phase).cos() * -0.3)),
+                Foe::Fighter => {
+                    let side = e.vel.x.clamp(-90.0, 90.0) / 90.0;
+                    (Model::Raider, Quat::from_euler(EulerRot::YXZ, -side * 0.3, e.vel.y.clamp(-60.0, 60.0) * 0.006, -side * 0.9))
+                }
+                Foe::Turret => {
+                    let d = p.pos - e.pos;
+                    (Model::Turret, Quat::from_rotation_y(d.x.atan2(d.z)))
+                }
+                Foe::Launcher => {
+                    let d = p.pos - e.pos;
+                    (Model::Launcher, Quat::from_rotation_y(d.x.atan2(d.z)))
+                }
+                Foe::Cruiser => (Model::Cruiser, Quat::from_rotation_z((e.age * 0.3 + e.phase).sin() * 0.02)),
+                Foe::Mine => (Model::Mine, Quat::from_euler(EulerRot::YXZ, e.age, e.age * 0.6, 0.0)),
+            };
+            models.push((model, Instance::new(e.pos, q, Vec3::splat(if e.kind == Foe::Drone { 1.35 } else { 1.0 }), one, if e.kind == Foe::Cruiser { e.flash * 0.15 } else { e.flash })));
+        }
+        for shot in &self.shots {
+            let color = if shot.ours { vec3(0.35, 0.95, 1.0) } else { vec3(1.0, 0.35, 0.12) };
+            let size = if shot.ours { vec3(0.9, 0.9, 1.3) } else { vec3(3.2, 3.2, 1.0) };
+            models.push((Model::Bolt, Instance::new(shot.pos, Quat::from_rotation_arc(Vec3::NEG_Z, shot.vel.normalize()), size, color, 0.0)));
+        }
+        for m in &self.missiles {
+            models.push((Model::Missile, Instance::new(m.pos, Quat::from_rotation_arc(Vec3::NEG_Z, m.vel.normalize()), Vec3::splat(1.3), one, 0.0)));
+        }
+        for m in &self.seekers {
+            models.push((Model::Missile, Instance::new(m.pos, Quat::from_rotation_arc(Vec3::NEG_Z, m.vel.normalize()), Vec3::splat(2.2), one, 0.0)));
+        }
+        for d in &self.shards {
+            models.push((Model::Shard, Instance::new(d.pos, d.turn, Vec3::splat(d.size), d.color, 0.0)));
+        }
+        for &(kind, at, taken) in &self.gifts {
+            if taken || -at.z < s - 30.0 || -at.z > s + 1800.0 {
+                continue;
+            }
+            let spin = Quat::from_rotation_y(self.time * 1.8);
+            models.push((Model::Ring, Instance::new(at, Quat::from_rotation_z(self.time * 0.7), one, gift_color(kind), 0.0)));
+            match kind {
+                Gift::Shield => models.push((Model::Cross, Instance::new(at, spin, one, one, 0.0))),
+                Gift::Missiles => models.push((Model::Rocket, Instance::new(at, spin, Vec3::splat(0.9), one, 0.0))),
+                Gift::Points => models.push((Model::Crystal, Instance::new(at - Vec3::Y * 2.4, spin, Vec3::splat(0.55), vec3(1.0, 0.75, 0.15), 0.0))),
+            }
+        }
+        if self.map.length - s < VIEW {
+            let at = vec3(self.map.way(self.map.length).x, 70.0, -self.map.length);
+            models.push((Model::Gate, Instance::new(at, Quat::from_rotation_z(self.time * 0.15), one, one, 0.0)));
+        }
+        for &(at, size, turn) in &self.clouds {
+            if -at.z > s - 50.0 && -at.z < s + VIEW {
+                models.push((Model::Cloud, Instance::new(at, Quat::from_rotation_y(turn), Vec3::splat(size), one, 0.0)));
+            }
+        }
+        let puffs = self
+            .particles
+            .iter()
+            .filter(|p| p.pos.z < eye.z - 1.5)
+            .map(|p| {
+                let t = 1.0 - p.life / p.span;
+                let mut color = p.color;
+                if p.kind == 1.0 {
+                    // Fire cools down to smoke
+                    let cold = smoothstep(0.25, 0.75, t);
+                    color = color.truncate().lerp(color.truncate().min(Vec3::splat(0.3)), cold).extend(color.w * (1.0 - smoothstep(0.55, 1.0, t)));
+                } else {
+                    color.w *= 1.0 - t;
+                }
+                Puff { pos: p.pos, size: lerp(p.size.0, p.size.1, if p.kind == 2.0 { t.sqrt() } else { t }), color, kind: [p.kind, p.turn, (p.turn * 0.159).fract(), 0.0] }
+            })
+            .collect();
+        Frame { camera: self.camera, time: self.time, models, puffs, boost: p.boost, hurt: self.hurt, white: self.white }
+    }
+}
+
+pub fn gift_color(g: Gift) -> Vec3 {
+    match g {
+        Gift::Shield => vec3(0.2, 1.0, 0.4),
+        Gift::Missiles => vec3(0.2, 0.5, 1.0),
+        Gift::Points => vec3(1.0, 0.7, 0.15),
+    }
+}
+
+fn radius(k: Foe) -> f32 {
+    match k {
+        Foe::Drone => 4.6,
+        Foe::Turret => 5.0,
+        Foe::Fighter => 5.6,
+        Foe::Mine => 3.4,
+        Foe::Launcher => 8.0,
+        Foe::Cruiser => SHIP.x,
+    }
+}
+
+impl Enemy {
+    /// Distance from a point to the body. Launchers stand on the ground, ships are boxes.
+    fn gap(&self, p: Vec3) -> f32 {
+        match self.kind {
+            Foe::Cruiser => ((p - self.pos).abs() - SHIP).max(Vec3::ZERO).length(),
+            Foe::Launcher => (p.distance(self.pos + Vec3::Y * 7.0) - 8.0).max(0.0),
+            k => (p.distance(self.pos) - radius(k)).max(0.0),
+        }
+    }
+
+    /// Whether something that moved from `a` to `b` came closer than `r`.
+    fn touched(&self, a: Vec3, b: Vec3, r: f32) -> bool {
+        let n = (a.distance(b) / 2.5).ceil().max(1.0) as usize;
+        self.pos.distance_squared(b) < 120.0 * 120.0 && (0..=n).any(|i| self.gap(a.lerp(b, i as f32 / n as f32)) < r)
+    }
+}
+
+/// Distance from a point to a line between two points.
+fn to_segment(p: Vec3, a: Vec3, b: Vec3) -> f32 {
+    let d = b - a;
+    let t = ((p - a).dot(d) / d.length_squared().max(1e-6)).clamp(0.0, 1.0);
+    p.distance(a + d * t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU32;
+
+    fn game(level: usize, seed: u64) -> Game {
+        Game::new(Arc::new(Map::build(level, seed, &AtomicU32::new(0))))
+    }
+
+    /// The canyon can really be flown, with the same controls the player has.
+    #[test]
+    fn autopilot_flies_every_level_without_touching_anything() {
+        std::thread::scope(|t| {
+            for level in 0..4 {
+                t.spawn(move || (0..6).for_each(|seed| fly_through(level, seed)));
+            }
+        });
+    }
+
+    fn fly_through(level: usize, seed: u64) {
+        let mut g = game(level, seed);
+        g.autopilot = true;
+        g.peaceful = true;
+        let mut top: f32 = 0.0;
+        for _ in 0..60 * 300 {
+            g.update(1.0 / 60.0, Input::default());
+            top = top.max(g.player.pos.y);
+            if g.phase != Phase::Flying {
+                break;
+            }
+        }
+        assert!(matches!(g.phase, Phase::Won(_)), "level {level} seed {seed}: {:?} at {}", g.phase, g.distance());
+        assert!(top < 100.0, "stays low, between the walls");
+    }
+
+    #[test]
+    fn height_is_limited() {
+        let mut g = game(0, 1);
+        g.peaceful = true;
+        for _ in 0..600 {
+            g.update(1.0 / 60.0, Input { climb: 1.0, ..Default::default() });
+        }
+        assert!(g.player.pos.y > CEILING - 15.0 && g.player.pos.y <= CEILING, "{}", g.player.pos.y);
+    }
+
+    #[test]
+    fn keys_move_the_fighter() {
+        for (input, axis, sign) in [
+            (Input { turn: -1.0, ..Default::default() }, 0, -1.0),
+            (Input { turn: 1.0, ..Default::default() }, 0, 1.0),
+            (Input { climb: 1.0, ..Default::default() }, 1, 1.0),
+            (Input { climb: -1.0, ..Default::default() }, 1, -1.0),
+        ] {
+            let mut g = game(0, 1);
+            let before = g.player.pos;
+            for _ in 0..30 {
+                g.update(1.0 / 60.0, input);
+            }
+            assert!((g.player.pos - before)[axis] * sign > 8.0);
+            assert!(g.player.pos.z < before.z - 40.0, "always flies forward");
+        }
+    }
+
+    fn seeker(g: &mut Game, d: Vec3) {
+        g.seekers.push(Seeker { pos: g.player.pos + d, vel: vec3(0.0, 0.0, 100.0), life: 9.0, smoke: 0.0 });
+    }
+
+    #[test]
+    fn homing_missiles_can_be_stopped() {
+        let fly = |level: usize, input: Input| {
+            let mut g = game(level, 1);
+            g.player.safe = 0.0;
+            // Off to the side, or they would only be shot down by chance
+            seeker(&mut g, vec3(25.0, 10.0, -300.0));
+            for i in 0..150 {
+                let press = i > 40 && input.pulse;
+                g.update(1.0 / 60.0, Input { pulse: press, ..input });
+            }
+            assert!(g.seekers.is_empty());
+            g.player.shield
+        };
+        assert!(fly(1, Input::default()) < 95.0, "hits whoever does nothing");
+        assert_eq!(fly(1, Input { pulse: true, ..Default::default() }), 100.0, "the pulse burns it");
+        assert_eq!(fly(0, Input::default()), 100.0, "the easy level does that by itself");
+        assert_eq!(fly(1, Input { turn: -1.0, climb: 0.6, ..Default::default() }), 100.0, "a sharp turn escapes it");
+    }
+
+    #[test]
+    fn a_cruise_ship_takes_many_hits_and_is_solid() {
+        let mut g = game(0, 1);
+        g.jump(300.0);
+        put(&mut g, Foe::Cruiser, vec3(0.0, 0.0, -700.0));
+        g.enemies[0].1.hp = 40.0;
+        g.player.shield = 1e6;
+        for _ in 0..90 {
+            g.update(1.0 / 60.0, Input { gun: true, speed: -1.0, ..Default::default() });
+        }
+        assert!(g.enemies.iter().any(|e| e.1.kind == Foe::Cruiser), "not at once");
+        for _ in 0..240 {
+            g.update(1.0 / 60.0, Input { gun: true, speed: -1.0, ..Default::default() });
+        }
+        assert!(g.score >= 1500, "{}", g.score);
+
+        put(&mut g, Foe::Cruiser, vec3(0.0, 0.0, -250.0));
+        g.enemies.last_mut().unwrap().1.hp = 1e6;
+        for _ in 0..180 {
+            g.update(1.0 / 60.0, Input::default());
+        }
+        assert!(matches!(g.phase, Phase::Wrecked(_)) || g.player.lives < 3);
+    }
+
+    /// The computer is a poor fighter; it shows that the levels are not unfair.
+    #[test]
+    fn levels_can_be_won_under_fire() {
+        let won: Vec<usize> = std::thread::scope(|t| {
+            let runs: Vec<_> = (0..4)
+                .map(|level| {
+                    t.spawn(move || {
+                        (0..6)
+                            .filter(|&seed| {
+                                let mut g = game(level, seed);
+                                g.autopilot = true;
+                                while !matches!(g.phase, Phase::Won(_) | Phase::Lost) {
+                                    g.update(1.0 / 60.0, Input::default());
+                                }
+                                println!("level {level} seed {seed}: {:?} at {:.0} of {}, {} fighters, {} kills", g.phase, g.distance(), g.map.length, g.player.lives, g.kills);
+                                g.phase != Phase::Lost
+                            })
+                            .count()
+                    })
+                })
+                .collect();
+            runs.into_iter().map(|r| r.join().unwrap()).collect()
+        });
+        assert!(won[0] >= 5 && won[1] >= 3, "{won:?} of 6 won");
+    }
+
+    #[test]
+    fn released_keys_level_the_wings_but_keep_the_direction() {
+        for side in [-1.0, 1.0] {
+            let mut g = game(0, 1);
+            g.peaceful = true;
+            g.player.pos.y = 200.0;
+            let mut fly = |n: usize, turn: f32, climb: f32| {
+                (0..n).for_each(|_| g.update(1.0 / 60.0, Input { turn, climb, ..Default::default() }));
+                (g.player.heading(), g.player.roll, g.player.vel.y)
+            };
+            let (_, banked, _) = fly(18, side, -0.5);
+            assert!(banked * side < -0.4, "leans into the turn");
+            let (heading, ..) = fly(30, 0.0, 0.0);
+            assert!(heading * side > 0.2);
+            let (later, roll, rise) = fly(60, 0.0, 0.0);
+            assert!((later - heading).abs() < 0.01, "{heading} became {later}");
+            assert!(roll.abs() < 0.02 && rise.abs() < 0.5, "level again");
+        }
+    }
+
+    #[test]
+    fn hitting_the_ground_explodes_and_costs_a_life() {
+        let mut g = game(0, 1);
+        let down = Input { climb: -1.0, ..Default::default() };
+        let mut n = 0;
+        while g.phase == Phase::Flying {
+            g.update(1.0 / 60.0, down);
+            n += 1;
+            assert!(n < 600, "never reached the ground");
+        }
+        assert!(matches!(g.phase, Phase::Wrecked(_)));
+        assert!(g.sounds.iter().any(|s| matches!(s, Sfx::Blast(_))) && !g.shards.is_empty());
+        for _ in 0..200 {
+            g.update(1.0 / 60.0, Input::default());
+        }
+        assert_eq!((g.phase, g.player.lives), (Phase::Flying, 2));
+        while g.phase != Phase::Lost {
+            g.update(1.0 / 60.0, down);
+            n += 1;
+            assert!(n < 6000);
+        }
+    }
+
+    fn put(g: &mut Game, kind: Foe, d: Vec3) {
+        let pos = g.player.pos + d;
+        g.enemies.push((999, Enemy { kind, pos, vel: Vec3::ZERO, hp: 2.0, flash: 0.0, home: pos, age: 0.0, reload: 99.0, phase: 0.0 }));
+    }
+
+    #[test]
+    fn gun_and_missile_destroy_enemies() {
+        let mut g = game(0, 1);
+        put(&mut g, Foe::Drone, vec3(0.0, 0.0, -300.0));
+        for _ in 0..90 {
+            g.update(1.0 / 60.0, Input { gun: true, ..Default::default() });
+        }
+        assert_eq!(g.kills, 1);
+
+        // Another one far behind it, straight in line, must not draw the fire away
+        let mut g = game(0, 1);
+        put(&mut g, Foe::Mine, vec3(12.0, 6.0, -250.0));
+        let far = g.player.pos + vec3(0.0, 0.0, -820.0);
+        g.spawn(Foe::Mine, far);
+        for _ in 0..40 {
+            g.update(1.0 / 60.0, Input { gun: true, ..Default::default() });
+        }
+        assert!(!g.enemies.iter().any(|e| e.0 == 999), "the near enemy is hit first");
+
+        let mut g = game(0, 1);
+        put(&mut g, Foe::Drone, vec3(60.0, 25.0, -400.0));
+        g.update(1.0 / 60.0, Input::default());
+        assert_eq!(g.lock, Some(999));
+        let before = g.player.missiles;
+        g.update(1.0 / 60.0, Input { missile: true, ..Default::default() });
+        assert_eq!(g.player.missiles, before - 1);
+        for _ in 0..150 {
+            g.update(1.0 / 60.0, Input::default());
+        }
+        assert_eq!(g.kills, 1, "the missile follows a target off to the side");
+    }
+}
