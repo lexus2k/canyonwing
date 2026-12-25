@@ -562,17 +562,50 @@ fn zone_mix(zones: &[(f32, Zone)], s: f32) -> [f32; 6] {
     out
 }
 
+/// The middle of the canyon in every row.
+fn lay_track(l: &Level, bend: Noise, rows: usize) -> Vec<f32> {
+    let mut free: f32 = 0.0;
+    (0..rows)
+        .map(|r| {
+            let s = START + r as f32 * ROW;
+            let calm = smoothstep(0.0, 700.0, s);
+            let turn = bend.at(s / 700.0, 0.5) * 2.0 + bend.at(s / 230.0, 7.5) * 0.5;
+            // Drawn back only weakly, so the track wanders far to both sides
+            free += ((turn * l.bend - free / 1500.0).clamp(-l.bend, l.bend)) * ROW * calm;
+            // Softly held on the map: straight up to 450, never beyond 620
+            free.signum() * (free.abs().min(450.0) + 170.0 * ((free.abs() - 450.0).max(0.0) / 170.0).tanh())
+        })
+        .collect()
+}
+
 fn lay_ways(l: &Level, rng: &mut Rng, zones: &[(f32, Zone)], mixes: &[[f32; 6]]) -> Vec<Way> {
-    let bend = Noise(rng.next() as u32);
-    let mut x = 0.0;
+    // A track that stays near the center is dull: draw until one swings to both sides
+    let rows = ((l.length - START) / ROW) as usize;
+    let swing = |t: &[f32]| {
+        let t = &t[..rows.min(t.len())];
+        let (low, high) = t.iter().fold((0f32, 0f32), |(a, b), &x| (a.min(x), b.max(x)));
+        let mean = t.iter().map(|x| x.abs()).sum::<f32>() / t.len() as f32;
+        (mean / (l.bend * 400.0)).min(-low / (l.bend * 550.0)).min(high / (l.bend * 550.0))
+    };
+    let mut best = (f32::MIN, Noise(0), vec![]);
+    for _ in 0..60 {
+        let bend = Noise(rng.next() as u32);
+        let track = lay_track(l, bend, mixes.len());
+        let s = swing(&track);
+        if s > best.0 {
+            best = (s, bend, track);
+        }
+        if s >= 1.0 {
+            break;
+        }
+    }
+    let (_, bend, track) = best;
     let mut ways: Vec<Way> = mixes
         .iter()
         .enumerate()
         .map(|(r, mix)| {
             let s = START + r as f32 * ROW;
-            let calm = smoothstep(0.0, 700.0, s);
-            let turn = bend.at(s / 520.0, 0.5) * 2.0 + bend.at(s / 230.0, 7.5) * 0.5;
-            x += ((turn * l.bend - x / 700.0).clamp(-l.bend, l.bend)) * ROW * calm;
+            let x = track[r];
             // Some stretches are wider, the rest stays narrow
             let open = 1.0 + 0.55 * smoothstep(0.12, 0.42, bend.at(s / 600.0, 11.5));
             let half = l.half * mix[5] * open * (1.0 + 0.2 * bend.at(s / 300.0, 3.5));
@@ -715,6 +748,29 @@ mod tests {
                 }
             }
             assert!(ships >= 6, "level {level}: only {ships} ships on six maps");
+        }
+    }
+
+    #[test]
+    fn the_track_wanders_far_from_the_center() {
+        // Mean distance before the track was widened, measured on 60 maps per level
+        for (level, old) in [45.0, 64.0, 82.0, 92.0].into_iter().enumerate() {
+            let l = &levels()[level];
+            let (mut sum, mut top, mut worst) = (0.0, 0f32, f32::MAX);
+            for seed in 0..60 {
+                let mut rng = Rng::new(seed * 31 + level as u64);
+                let rows = ((l.length - START) / ROW) as usize;
+                let zones = lay_zones(l, &mut rng);
+                let mixes: Vec<_> = (0..rows).map(|r| zone_mix(&zones, START + r as f32 * ROW)).collect();
+                let ways = lay_ways(l, &mut rng, &zones, &mixes);
+                top = ways.iter().map(|w| w.x.abs()).fold(top, f32::max);
+                let mean = ways.iter().map(|w| w.x.abs()).sum::<f32>() / rows as f32;
+                worst = worst.min(mean);
+                sum += mean / 60.0;
+                assert!(ways.iter().any(|w| w.x > 100.0) && ways.iter().any(|w| w.x < -100.0), "swings to both sides");
+            }
+            println!("level {level}: mean distance {sum:.0}, {:.1} times as before, straightest map {:.1} times, at most {top:.0}", sum / old, worst / old);
+            assert!(worst > old * 1.5 && top <= 620.0);
         }
     }
 
