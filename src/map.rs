@@ -20,7 +20,7 @@ pub const VIEW: f32 = 3200.0;
 pub const START: f32 = -400.0;
 /// The player is held inside this half width.
 pub const SIDE: f32 = 760.0;
-const EDGE: f32 = 2600.0;
+pub const EDGE: f32 = 3500.0;
 const FINE: f32 = 9.0;
 const BLOCK: f32 = 70.0;
 

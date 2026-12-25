@@ -15,10 +15,12 @@ const RELOAD: f32 = 0.085;
 /// Seconds until the pulse is ready again, and how far it reaches.
 const PULSE_TIME: f32 = 9.0;
 const PULSE_RANGE: f32 = 190.0;
-/// Steepest heading: metres sideways per metre forward. About 36 degrees.
-const MAX_HEADING: f32 = 0.72;
+/// Steepest heading: metres sideways per metre forward. About 47 degrees.
+const MAX_HEADING: f32 = 1.08;
 /// How fast a held key changes the heading, per second.
-const TURN_RATE: f32 = 1.35;
+const TURN_RATE: f32 = 1.75;
+/// Fastest climb and dive: metres up per metre forward.
+const MAX_CLIMB: f32 = 0.52;
 const LOCK_RANGE: f32 = 900.0;
 /// Pauses after a crash before the next fighter starts.
 const WRECK_TIME: f32 = 2.6;
@@ -341,9 +343,9 @@ impl Game {
         let want = self.level.speed * (1.0 + 0.55 * input.speed.max(0.0) - 0.35 * (-input.speed).max(0.0));
         p.vel.z += (-want - p.vel.z) * (1.0 - (-1.8 * dt).exp());
         p.vel.x = heading * -p.vel.z;
-        let side = p.vel.z.abs().max(60.0) * MAX_HEADING;
+        let rise = p.vel.z.abs().max(60.0) * MAX_CLIMB;
         let ease = 1.0 - (-5.0 * dt).exp();
-        p.vel.y += (input.climb * side * 0.72 - p.vel.y) * ease;
+        p.vel.y += (input.climb * rise - p.vel.y) * ease;
         // The air gets thin below the ceiling and at the sides of the map
         p.vel.y = p.vel.y.min((CEILING - p.pos.y) * 2.2);
         p.vel.x = p.vel.x.clamp((-SIDE - p.pos.x) * 1.6, (SIDE - p.pos.x) * 1.6);
@@ -1048,10 +1050,11 @@ impl Game {
                 models.push((Model::Cloud, Instance::new(at, Quat::from_rotation_y(turn), Vec3::splat(size), one, 0.0)));
             }
         }
+        let ahead = (self.camera.look - eye).normalize();
         let puffs = self
             .particles
             .iter()
-            .filter(|p| p.pos.z < eye.z - 1.5)
+            .filter(|p| (p.pos - eye).dot(ahead) > 1.5)
             .map(|p| {
                 let t = 1.0 - p.life / p.span;
                 let mut color = p.color;
@@ -1286,6 +1289,18 @@ mod tests {
             let (later, roll, rise) = fly(60, 0.0, 0.0);
             assert!((later - heading).abs() < 0.01, "{heading} became {later}");
             assert!(roll.abs() < 0.02 && rise.abs() < 0.5, "level again");
+        }
+    }
+
+    #[test]
+    fn turns_reach_a_steep_angle_quickly() {
+        for side in [-1.0, 1.0] {
+            let mut g = game(0, 1);
+            g.peaceful = true;
+            g.player.pos.y = 230.0;
+            (0..54).for_each(|_| g.update(1.0 / 60.0, Input { turn: side, ..Default::default() }));
+            let angle = (g.player.heading() * side).atan().to_degrees();
+            assert!(angle > 45.0, "{angle} degrees after 0.9 seconds");
         }
     }
 

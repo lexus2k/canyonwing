@@ -1,7 +1,7 @@
 //! Draws the world with wgpu: two shadow maps, the scene, glow, then the interface.
 
 use crate::level::{Level, hex, levels};
-use crate::map::{CHUNK, CHUNK_LEN, Map, ROW, START, VIEW};
+use crate::map::{CHUNK, CHUNK_LEN, EDGE, Map, ROW, START, VIEW};
 use crate::mesh::{MODELS, Model, Vertex, build};
 use anyhow::{Context, Result, anyhow};
 use bytemuck::{Pod, Zeroable};
@@ -795,7 +795,7 @@ fn planes(m: &Mat4) -> [Vec4; 6] {
 
 fn visible(planes: &[Vec4; 6], chunk: usize) -> bool {
     let z = -(START + chunk as f32 * CHUNK_LEN);
-    let (low, high) = (vec3(-2700.0, -30.0, z - CHUNK_LEN), vec3(2700.0, 900.0, z));
+    let (low, high) = (vec3(-EDGE - 200.0, -30.0, z - CHUNK_LEN), vec3(EDGE + 200.0, 900.0, z));
     planes.iter().all(|p| {
         let n = p.truncate();
         let far = Vec3::select(n.cmpgt(Vec3::ZERO), high, low);
