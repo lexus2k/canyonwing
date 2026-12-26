@@ -269,6 +269,8 @@ pub struct Game {
     particles: Vec<Particle>,
     shards: Vec<Shard>,
     glares: Vec<Glare>,
+    /// When each flock was startled.
+    startled: Vec<f32>,
     clouds: Vec<(Vec3, f32, f32)>,
     gifts: Vec<(Gift, Vec3, bool)>,
     next_foe: usize,
@@ -331,6 +333,7 @@ impl Game {
             particles: vec![],
             shards: vec![],
             glares: vec![],
+            startled: vec![f32::MAX; map.flocks.len()],
             clouds,
             gifts,
             next_foe: 0,
@@ -438,6 +441,12 @@ impl Game {
         self.move_seekers(dt);
         self.steam(dt);
         self.burn(dt);
+        let (here, now) = (self.distance(), self.time);
+        for (f, t) in self.map.flocks.iter().zip(&mut self.startled) {
+            if *t == f32::MAX && (0.0..250.0).contains(&(-f.z - here)) {
+                *t = now;
+            }
+        }
         self.move_effects(dt);
         self.place_camera(dt);
     }
@@ -1243,6 +1252,32 @@ impl Game {
         lights.truncate(LIGHTS);
     }
 
+    /// Birds sit on the ground and fly up and away from the route when the fighter comes.
+    fn birds(&self, models: &mut Vec<(Model, Instance)>) {
+        let here = self.distance();
+        let color = if self.level.look.night > 0.5 { vec3(0.75, 0.85, 1.0) } else { vec3(0.95, 0.95, 0.92) };
+        for (k, (f, &start)) in self.map.flocks.iter().zip(&self.startled).enumerate() {
+            if !(-60.0..700.0).contains(&(-f.z - here)) {
+                continue;
+            }
+            let out = (f.x - self.map.way(-f.z).x).signum();
+            let mut rng = Rng::new(k as u64 * 31 + 9);
+            for _ in 0..11 {
+                let (dx, dz, wait, speed, beat) = (rng.range(-9.0, 9.0), rng.range(-12.0, 12.0), rng.range(0.0, 0.7), rng.range(0.8, 1.2), rng.range(0.0, 6.28));
+                let t = (self.time - start - wait).max(0.0) * if start == f32::MAX { 0.0 } else { speed };
+                let ease = t * t / (t + 0.6);
+                let to = vec3(out * rng.range(7.0, 13.0), rng.range(9.0, 14.0), rng.range(-16.0, -5.0));
+                let pos = *f + vec3(dx, 0.0, dz) + to * ease;
+                // Not into the ground of a rising bank
+                let pos = vec3(pos.x, pos.y.max(self.map.surface(pos.x, -pos.z) + 1.0), pos.z);
+                let flap = if t > 0.0 { (self.time * 13.0 + beat).sin() * 1.3 } else { 0.2 };
+                let flap = if flap.abs() < 0.15 { 0.15 } else { flap };
+                let turn = Quat::from_rotation_y((-to.x).atan2(-to.z));
+                models.push((Model::Bird, Instance::new(pos, turn, vec3(3.0, 3.0 * flap, 3.0), color, 0.0)));
+            }
+        }
+    }
+
     pub fn frame(&self) -> Frame {
         let s = self.distance();
         let eye = self.camera.eye;
@@ -1332,6 +1367,7 @@ impl Game {
             lights.push(Light { pos, range: 120.0, color: vec3(1.0, 0.32, 0.07) * 3.2 * flicker, cone: -2.0, dir: Vec3::Y, ring: 0.0 });
         }
         self.spot_lights(&mut models, &mut lights, &mut glows);
+        self.birds(&mut models);
         for d in &self.shards {
             models.push((Model::Shard, Instance::new(d.pos, d.turn, Vec3::splat(d.size), d.color, 0.0)));
         }

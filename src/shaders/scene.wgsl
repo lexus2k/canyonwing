@@ -86,6 +86,73 @@ fn lava(p: vec3f, off: f32) -> Lava {
     return o;
 }
 
+struct Wall {
+    // Light and dark of the rock
+    tone: f32,
+    // What lies on the ledges, and how much
+    cover: vec4f,
+    // Added to the normal
+    lean: vec3f,
+}
+
+// Ledges, blocks and cracks of a steep wall. All of it fades away with the distance
+fn wall(p: vec3f, n: vec3f, big: f32, small: f32, far: f32, green: vec3f) -> Wall {
+    let near = 1.0 - smoothstep(250.0, 800.0, far);
+    // Along the wall, whichever way it runs
+    let across = abs(n.x) > abs(n.z);
+    let u = select(p.x, p.z, across);
+    let tangent = select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 0.0, 1.0), across);
+    // Broad ribs from top to bottom
+    let r0 = noise(vec2f(u / 15.0, p.y / 70.0));
+    // Layers of uneven height that rise and fall; only some have a ledge, and only in places
+    let raw = (p.y + (big - 0.5) * 30.0 + (small - 0.5) * 3.0 + r0 * 7.0) / 13.0;
+    let v = raw + 0.30 * sin(raw * 2.3);
+    let row = floor(v);
+    let t = v - row;
+    let k = hash(vec2f(row, 4.0));
+    let ledge = smoothstep(0.40, 0.66, noise(vec2f(u / 38.0, row * 3.7)) + (k - 0.5) * 0.35);
+    // Broken blocks of very different width with crooked, unfinished cracks; seen close up only
+    var tone = 0.5;
+    var crack = 0.0;
+    var rib = 0.0;
+    let close = 1.0 - smoothstep(180.0, 380.0, far);
+    if close > 0.01 {
+        let wide = 16.0 + 30.0 * k;
+        let crooked = (noise(vec2f(u / 5.0, p.y / 4.0)) - 0.5) * 3.4;
+        let q = (u + crooked + t * 5.0 * (k - 0.5)) / wide + k * 9.0;
+        let block = floor(q);
+        tone = mix(0.5, hash(vec2f(block, row)), close);
+        let gap = min(fract(q), 1.0 - fract(q)) * wide;
+        let which = hash(vec2f(block + step(0.5, fract(q)), row + 0.5));
+        let line = max(0.25 + 0.55 * which, far * 0.0020) * smoothstep(0.0, 0.5, abs(t - which));
+        crack = (1.0 - smoothstep(line * 0.3, line + 0.05, gap)) * step(0.45, which) * close;
+        rib = (r0 - noise(vec2f((u + 3.0) / 15.0, p.y / 70.0))) * close;
+    }
+
+    var o: Wall;
+    // Dark below a ledge, a bright edge on top of it
+    let deep = 0.10 + 0.18 * k;
+    let under = (1.0 - smoothstep(0.0, deep, t)) * ledge;
+    let edge = smoothstep(0.80, 0.94, t) * ledge;
+    o.tone = mix(1.0, (0.90 + 0.18 * tone) * (0.80 + 0.40 * r0) * (1.0 - 0.45 * under) * (1.0 - 0.45 * crack) * (1.0 + 0.10 * edge), near);
+    o.lean = (vec3f(0.0, 1.0 * edge - 0.6 * under, 0.0) + tangent * ((tone - 0.5) * 0.40 + rib * 3.2)) * near;
+    // Grass, sand or snow
+    let night = g.sky_top.a > 0.5;
+    let desert = g.grass0.a > 0.0;
+    var on_top = green;
+    if desert {
+        on_top = g.sand.rgb * 0.85;
+    } else if night {
+        on_top = g.snow.rgb;
+    }
+    var much = 0.0;
+    if edge > 0.02 {
+        much = smoothstep(0.45, 0.62, noise(vec2f(u / 21.0, row * 1.9 + 7.0)));
+    }
+    o.cover = vec4f(on_top, edge * much * near * select(1.0, 0.55, desert));
+    return o;
+}
+
 @fragment
 fn fs_ground(i: Ground) -> @location(0) vec4f {
     let p = i.p;
@@ -105,8 +172,30 @@ fn fs_ground(i: Ground) -> @location(0) vec4f {
     var green = mix(g.grass0.rgb, g.grass1.rgb, smoothstep(0.42, 0.58, big + (small - 0.5) * 0.35));
     // Tufts and flowers near by
     green *= 0.94 + 0.12 * step(0.55, small);
+    // Meadows with flowers, seen close up only
+    if far < 280.0 && g.grass0.a == 0.0 && g.sky_top.a < 0.5 && smooth_n.y > 0.75 && i.extra.y < 0.3 {
+        let meadow = smoothstep(0.58, 0.72, noise(p.xz / 34.0 + 40.0));
+        let q = p.xz / 1.7;
+        let cell = floor(q);
+        let k = hash(cell);
+        let r = length(fract(q) - 0.3 - 0.4 * vec2f(k, fract(k * 7.0)));
+        let kind = fract(k * 13.0);
+        var bloom = vec3f(0.95, 0.90, 0.80);
+        bloom = select(bloom, vec3f(0.95, 0.62, 0.08), kind > 0.35);
+        bloom = select(bloom, vec3f(0.80, 0.16, 0.28), kind > 0.65);
+        bloom = select(bloom, vec3f(0.42, 0.30, 0.85), kind > 0.85);
+        green = mix(green, bloom, step(r, 0.13 + 0.10 * fract(k * 3.0)) * step(0.70, fract(k * 5.0)) * meadow * 0.75 * (1.0 - smoothstep(110.0, 280.0, far)));
+    }
     let flat_part = smoothstep(0.70, 0.78, smooth_n.y + (small - 0.5) * 0.12);
-    var c = mix(rock, green, flat_part);
+    var stone = rock;
+    var chisel = vec3f(0.0);
+    let steep = (1.0 - flat_part) * (1.0 - smoothstep(450.0, 800.0, far));
+    if steep > 0.01 {
+        let w = wall(p, smooth_n, big, small, far, green);
+        stone = mix(rock * mix(1.0, w.tone, steep), w.cover.rgb, w.cover.a * steep);
+        chisel = w.lean * steep;
+    }
+    var c = mix(stone, green, flat_part);
     let snow = smoothstep(0.0, 12.0, p.y - g.sky_low.a + (big - 0.5) * 90.0) * smoothstep(0.52, 0.62, smooth_n.y + (small - 0.5) * 0.1);
     c = mix(c, g.snow.rgb, snow);
     let beach = 1.0 - smoothstep(3.4, 4.4, p.y + (big - 0.5) * 3.0);
@@ -153,12 +242,12 @@ fn fs_ground(i: Ground) -> @location(0) vec4f {
         let car = step(0.93, noise(vec2f(along / 6.0 + g.eye.w * 5.0, lane * 3.7)));
         glow += vec3f(1.0, 0.75, 0.4) * car * paved * street * (1.0 - smoothstep(0.6, 1.1, abs(edge + 1.6))) * (0.6 + g.sky_top.a);
     }
-    var bumpy = n;
+    var bumpy = normalize(n + chisel);
     if i.extra.w > 0.02 && i.extra.y > 0.1 && p.y > -3.0 {
         let l = lava(p, (i.extra.w - 0.5) * 136.0);
         c = mix(c, vec3f(0.05, 0.036, 0.036) * (0.7 + 0.6 * small), l.burnt);
         glow += l.light;
-        bumpy = normalize(n + vec3f(0.0, 0.0, l.lean));
+        bumpy = normalize(bumpy + vec3f(0.0, 0.0, l.lean));
     }
     // Slow shadows of clouds
     let cloud = 1.0 - 0.32 * smoothstep(0.50, 0.62, fbm(p.xz / 620.0 + g.eye.w * 0.004)) * (1.0 - g.sky_top.a);

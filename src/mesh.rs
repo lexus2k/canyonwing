@@ -26,7 +26,7 @@ macro_rules! models {
 }
 models!(
     Tree, TreeFar, Pine, PineFar, Palm, Cactus, Crystal, Rock, Tower, Needle, Twist, Saucer, Pyramid, Dome, Cloud, Fighter, Flame, Raider, Drone, Turret, Mine, Missile,
-    Bolt, Ring, Gate, Shard, Cross, Rocket, Launcher, Battleship, Beam, Steps, StepsFar, Twin, TwinFar, Drum, DrumFar, Cluster, ClusterFar, Crown
+    Bolt, Ring, Gate, Shard, Cross, Rocket, Launcher, Battleship, Beam, Steps, StepsFar, Twin, TwinFar, Drum, DrumFar, Cluster, ClusterFar, Crown, House, HouseFar, Arch, Boat, Bird
 );
 
 #[derive(Clone, Copy)]
@@ -302,6 +302,55 @@ pub fn build(model: Model) -> Vec<Vertex> {
             b.cuboid(vec3(0.0, 0.884, 0.0), vec3(0.75, 0.006, 0.75));
             b.p = paint(0x8894aa);
             b.lathe(Vec3::ZERO, 6, &[(0.88, 0.3), (0.93, 0.25), (0.935, 0.05), (1.12, 0.01)], false);
+        }
+        // A small house, its roof along z
+        Model::House | Model::HouseFar => {
+            b.p = paint(0xe8dcc4);
+            b.cuboid(vec3(0.0, 1.8, 0.0), vec3(3.2, 2.8, 4.4));
+            let gable = |z: f32| vec![vec3(-3.2, 4.6, z), vec3(3.2, 4.6, z), vec3(0.0, 7.4, z)];
+            b.loft(&[gable(-4.4), gable(4.4)], false, true);
+            b.p = paint(0xffffff).tinted();
+            for d in [-1.0, 1.0] {
+                let slab = |z: f32| vec![vec3(d * 4.0, 4.0, z), vec3(d * 4.0, 4.5, z), vec3(0.0, 8.0, z), vec3(0.0, 7.4, z)];
+                b.loft(&[slab(-5.0), slab(5.0)], false, true);
+            }
+            if model == Model::House {
+                b.p = paint(0x8a7a6c);
+                b.cuboid(vec3(1.6, 7.2, 2.4), vec3(0.45, 1.5, 0.45));
+                b.p = paint(0x6a4a34);
+                b.cuboid(vec3(0.0, 0.8, 4.4), vec3(0.7, 1.4, 0.12));
+                b.p = paint(0xffc060).glow(0.55);
+                for z in [-2.4, 0.0, 2.4] {
+                    b.cuboid(vec3(0.0, 2.6, z), vec3(3.28, 0.7, 0.55));
+                }
+            }
+        }
+        // One arch of a stone bridge, ten long in x; the water is at the bottom
+        Model::Arch => {
+            b.p = paint(0xffffff).tinted();
+            b.cuboid(vec3(0.0, 9.0, 0.0), vec3(5.0, 1.0, 2.6));
+            b.cuboid(vec3(0.0, 10.5, 2.4), vec3(5.0, 0.5, 0.25));
+            b.cuboid(vec3(0.0, 10.5, -2.4), vec3(5.0, 0.5, 0.25));
+            for d in [-1.0, 1.0] {
+                b.cuboid(vec3(d * 4.4, 3.0, 0.0), vec3(0.6, 5.2, 2.3));
+                b.cuboid(vec3(d * 3.3, 6.9, 0.0), vec3(0.6, 1.2, 2.3));
+                b.cuboid(vec3(d * 2.2, 7.6, 0.0), vec3(0.6, 0.5, 2.3));
+            }
+        }
+        Model::Boat => {
+            b.p = paint(0x9a5a34);
+            b.hull(0.0, 6, 0.8, &[(-5.5, 0.2, 0.3, 1.1), (-2.0, 1.5, 0.9, 0.5), (3.0, 1.6, 0.9, 0.5), (4.6, 1.2, 0.8, 0.6)], false);
+            b.p = paint(0x6a4a34);
+            b.lathe(vec3(0.0, 0.6, -0.6), 5, &[(0.0, 0.14), (11.0, 0.07)], false);
+            b.p = paint(0xffffff).tinted();
+            b.blade((vec3(0.0, 2.0, -0.3), vec3(0.6, 2.0, 4.4), 0.08), (vec3(0.0, 10.8, -0.4), vec3(0.1, 10.8, 0.1), 0.05));
+            b.blade((vec3(0.0, 1.8, -5.0), vec3(0.4, 1.8, -1.0), 0.06), (vec3(0.0, 9.6, -0.9), vec3(0.0, 9.6, -0.8), 0.04));
+        }
+        // Wings raised; the height of the instance flaps them
+        Model::Bird => {
+            b.p = paint(0xffffff).tinted();
+            b.ball(Vec3::ZERO, vec3(0.13, 0.12, 0.5), 5, 3, false);
+            b.both(|b| b.blade((vec3(0.1, 0.0, -0.22), vec3(0.1, 0.0, 0.22), 0.03), (vec3(1.15, 0.55, 0.05), vec3(1.15, 0.55, 0.2), 0.02)));
         }
         // Gets narrower in steps, with ribs up the walls
         Model::Steps | Model::StepsFar => {

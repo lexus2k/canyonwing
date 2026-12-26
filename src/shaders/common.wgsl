@@ -31,6 +31,8 @@ struct Globals {
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var shadow_map: texture_depth_2d;
 @group(0) @binding(2) var shadow_sampler: sampler_comparison;
+@group(0) @binding(3) var noise_map: texture_2d<f32>;
+@group(0) @binding(4) var noise_sampler: sampler;
 
 fn hash(p: vec2f) -> f32 {
     var q = fract(p * vec2f(0.1031, 0.1130));
@@ -38,12 +40,12 @@ fn hash(p: vec2f) -> f32 {
     return fract((q.x + q.y) * q.x * 7.13);
 }
 
-// 0 to 1
+// 0 to 1, from a picture of random numbers
 fn noise(p: vec2f) -> f32 {
     let i = floor(p);
     let f = fract(p);
     let u = f * f * (3.0 - 2.0 * f);
-    return mix(mix(hash(i), hash(i + vec2f(1.0, 0.0)), u.x), mix(hash(i + vec2f(0.0, 1.0)), hash(i + vec2f(1.0, 1.0)), u.x), u.y);
+    return textureSampleLevel(noise_map, noise_sampler, (i + u + 0.5) / 256.0, 0.0).r;
 }
 
 fn fbm(p: vec2f) -> f32 {

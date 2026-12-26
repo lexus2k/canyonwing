@@ -210,6 +210,7 @@ pub struct Renderer {
     post_layout: wgpu::BindGroupLayout,
     globals: wgpu::Buffer,
     globals_bind: wgpu::BindGroup,
+    noise: wgpu::TextureView,
     lights: [(wgpu::Buffer, wgpu::BindGroup); 2],
     shadow_view: wgpu::TextureView,
     shadow_size: u32,
@@ -337,7 +338,7 @@ impl Renderer {
         };
 
         let layout = |entries: &[_]| device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries });
-        let globals_layout = layout(&[uniform(0), texture(1, true), sampler(2, wgpu::SamplerBindingType::Comparison)]);
+        let globals_layout = layout(&[uniform(0), texture(1, true), sampler(2, wgpu::SamplerBindingType::Comparison), texture(3, false), sampler(4, wgpu::SamplerBindingType::Filtering)]);
         let light_layout = layout(&[uniform(0)]);
         let post_layout = layout(&[uniform(0), texture(1, false), texture(2, false), texture(3, false), sampler(4, wgpu::SamplerBindingType::Filtering)]);
         let uniforms = wgpu::BufferUsages::UNIFORM;
@@ -398,7 +399,8 @@ impl Renderer {
             })
             .collect();
         let vertex = wgpu::BufferUsages::VERTEX;
-        let (shadow_view, shadow_size, globals_bind) = shadow_target(&device, &globals_layout, &globals, quality);
+        let noise = noise_picture(&device, &queue);
+        let (shadow_view, shadow_size, globals_bind) = shadow_target(&device, &globals_layout, &globals, &noise, quality);
         let pipes = pipelines(&device, &globals_layout, quality.values().1);
         let targets = targets(&device, &post_layout, &linear, size, quality);
         Ok(Renderer {
@@ -408,6 +410,7 @@ impl Renderer {
             size,
             out_format,
             globals_bind,
+            noise,
             lights,
             shadow_view,
             shadow_size,
@@ -432,7 +435,7 @@ impl Renderer {
 
     pub fn set_quality(&mut self, q: Quality) {
         self.quality = q;
-        (self.shadow_view, self.shadow_size, self.globals_bind) = shadow_target(&self.device, &self.globals_layout, &self.globals, q);
+        (self.shadow_view, self.shadow_size, self.globals_bind) = shadow_target(&self.device, &self.globals_layout, &self.globals, &self.noise, q);
         self.pipes = pipelines(&self.device, &self.globals_layout, q.values().1);
         self.targets = targets(&self.device, &self.post_layout, &self.linear, self.size, q);
     }
@@ -451,6 +454,14 @@ impl Renderer {
             (c.width, c.height) = self.size;
             s.configure(&self.device, c);
         }
+    }
+
+    /// Draws as fast as it can instead of waiting for the display, to measure the speed.
+    pub fn hurry(&mut self) {
+        if let Some((_, c)) = &mut self.surface {
+            c.present_mode = wgpu::PresentMode::AutoNoVsync;
+        }
+        self.configure();
     }
 
     pub fn aspect(&self) -> f32 {
@@ -521,6 +532,7 @@ impl Renderer {
                     Model::Twin => Model::TwinFar,
                     Model::Drum => Model::DrumFar,
                     Model::Cluster => Model::ClusterFar,
+                    Model::House => Model::HouseFar,
                     m => m,
                 };
                 match part.last_mut() {
@@ -854,10 +866,35 @@ fn visible(planes: &[Vec4; 6], chunk: usize) -> bool {
     })
 }
 
-fn shadow_target(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, globals: &wgpu::Buffer, q: Quality) -> (wgpu::TextureView, u32, wgpu::BindGroup) {
+/// Random numbers for `noise` in the shaders; far quicker than computing them for every point.
+fn noise_picture(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
+    const N: u32 = 256;
+    let mut rng = Rng::new(4711);
+    // Half precision, for numbers from 0 to 1
+    let half = |v: f32| if v < 0.0001 { 0u16 } else { ((v.to_bits() - 0x3800_0000) >> 13) as u16 };
+    let data: Vec<u16> = (0..N * N).map(|_| half(rng.f())).collect();
+    let size = wgpu::Extent3d { width: N, height: N, depth_or_array_layers: 1 };
+    let t = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("noise"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(N * 2), rows_per_image: None };
+    queue.write_texture(t.as_image_copy(), bytemuck::cast_slice(&data), layout, size);
+    t.create_view(&Default::default())
+}
+
+fn shadow_target(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, globals: &wgpu::Buffer, noise: &wgpu::TextureView, q: Quality) -> (wgpu::TextureView, u32, wgpu::BindGroup) {
     // Both maps side by side in one picture
     let size = q.values().2.min(device.limits().max_texture_dimension_2d / 2);
     let view = picture(device, (size * 2, size), DEPTH, 1);
+    let around = wgpu::AddressMode::Repeat;
+    let repeat = device.create_sampler(&wgpu::SamplerDescriptor { address_mode_u: around, address_mode_v: around, mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
     let compare = device.create_sampler(&wgpu::SamplerDescriptor {
         mag_filter: wgpu::FilterMode::Linear,
         min_filter: wgpu::FilterMode::Linear,
@@ -871,6 +908,8 @@ fn shadow_target(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, globals:
             wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&compare) },
+            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(noise) },
+            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&repeat) },
         ],
     });
     (view, size, bind)

@@ -192,7 +192,10 @@ impl App {
             )?,
         );
         let size = window.inner_size();
-        let renderer = Renderer::new(Some(window.clone()), (size.width, size.height), self.saved.quality)?;
+        let mut renderer = Renderer::new(Some(window.clone()), (size.width, size.height), self.saved.quality)?;
+        if self.opts.bench.is_some() {
+            renderer.hurry();
+        }
         let input = egui_winit::State::new(self.egui.clone(), egui::ViewportId::ROOT, &*window, Some(window.scale_factor() as f32), None, None);
         Ok(Running { window, renderer, input })
     }

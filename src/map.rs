@@ -146,6 +146,8 @@ pub struct Map {
     pub gifts: Vec<(Gift, Vec3)>,
     pub lamps: Vec<Lamp>,
     pub lava: Vec<Lava>,
+    /// Where birds sit, sorted.
+    pub flocks: Vec<Vec3>,
     /// Bird's eye picture: one column per row of ground, `PICTURE` pixels high.
     pub picture: Vec<[u8; 4]>,
 }
@@ -246,13 +248,15 @@ impl Map {
             }
         });
 
-        let mut m = Map { level, seed, length: l.length, xs, rows, heights, extra, ways, zones, objects: vec![], foes: vec![], ships: vec![], gifts: vec![], lamps: vec![], lava: vec![], picture: vec![] };
+        let mut m = Map { level, seed, length: l.length, xs, rows, heights, extra, ways, zones, objects: vec![], foes: vec![], ships: vec![], gifts: vec![], lamps: vec![], lava: vec![], flocks: vec![], picture: vec![] };
         m.shade();
         progress.store(75, Ordering::Relaxed);
         m.objects = vec![vec![]; (rows - 1) / CHUNK];
         m.pour_lava(l);
         m.plant(l, noise, &mixes, &mut rng);
+        m.drop_rocks(l);
         m.build_cities(l, &mixes, &mut rng);
+        m.settle(l);
         progress.store(88, Ordering::Relaxed);
         m.place_foes(l, &mut rng);
         m.light_cities();
@@ -411,7 +415,7 @@ impl Map {
             for i in -70i32..70 {
                 let (x, s) = (i as f32 * 14.0 + rng.range(0.0, 14.0), s0 + rng.range(0.0, ROW));
                 let grove = patch.fbm(x / 170.0, s / 170.0, 2);
-                let p = mix[3] * smoothstep(-0.25, 0.45, grove) * 0.5 + 0.004;
+                let p = mix[3] * smoothstep(-0.25, 0.45, grove) * if l.desert || l.look.night > 0.5 { 0.5 } else { 0.62 } + 0.004;
                 if !rng.chance(p) {
                     continue;
                 }
@@ -442,6 +446,112 @@ impl Map {
                 };
                 let turn = rng.range(0.0, 6.28);
                 self.put(Object { model, pos: vec3(x, h - 0.4, -s), scale: Vec3::splat(size), turn, tint, solid: Solid::Round(r * size, high * size) });
+            }
+        }
+    }
+
+    /// Boulders at the foot of the canyon walls; own random numbers.
+    fn drop_rocks(&mut self, l: &Level) {
+        let mut rng = Rng::new(self.seed.wrapping_mul(211) ^ 0x70c5);
+        let tone = l.look.rock.map(hex);
+        for (i, &(from, kind)) in self.zones.clone().iter().enumerate() {
+            let to = self.zones.get(i + 1).map_or(self.length, |z| z.0);
+            let mut s = from + 60.0;
+            while kind == Zone::Canyon && s < to {
+                s += rng.range(18.0, 60.0);
+                let (w, side) = (self.way(s), rng.sign());
+                // Where the ground begins to rise
+                let Some(o) = (0..40).map(|i| w.half * 0.5 + i as f32 * 4.0).find(|&o| {
+                    let x = w.x + side * o;
+                    self.height(x + side * 8.0, s) - self.height(x, s) > 5.0
+                }) else {
+                    continue;
+                };
+                for _ in 0..1 + rng.below(3) {
+                    let (x, s, size) = (w.x + side * (o + rng.range(-9.0, 5.0)), s + rng.range(-12.0, 12.0), 0.8 + 2.2 * rng.f().powi(3));
+                    let h = self.height(x, s);
+                    if h < 1.5 || h > 40.0 || self.burnt(x, s) {
+                        continue;
+                    }
+                    let scale = Vec3::splat(size) * vec3(1.0, rng.range(0.8, 1.3), 1.0);
+                    let tint = tone[rng.below(2)] * rng.range(0.75, 1.0);
+                    self.put(Object { model: Model::Rock, pos: vec3(x, h - 0.5 * size, -s), scale, turn: rng.range(0.0, 6.28), tint, solid: Solid::Round(2.4 * size, 2.3 * size) });
+                }
+            }
+        }
+    }
+
+    /// Villages, bridges, boats and birds. Few of each; own random numbers.
+    fn settle(&mut self, l: &Level) {
+        let mut rng = Rng::new(self.seed.wrapping_mul(149) ^ 0x51de);
+        let night = l.look.night > 0.5;
+        let roofs = if night { [0xdfeaff, 0xc4d4f0, 0xb0c0e8] } else if l.desert { [0xd8a878, 0xc88858, 0xe0b890] } else { [0xc8503a, 0xb0603a, 0x9a4a50] }.map(hex);
+        let stone = hex(l.look.rock[1]) * 1.1;
+        for (i, &(from, kind)) in self.zones.clone().iter().enumerate() {
+            let to = self.zones.get(i + 1).map_or(self.length, |z| z.0).min(self.length);
+            let open = matches!(kind, Zone::Hills | Zone::Forest);
+            if from < 0.0 || to - from < 400.0 {
+                continue;
+            }
+            for _ in 0..if open { 2 } else { 0 } {
+                self.village(rng.range(from + 120.0, to - 120.0), &roofs, &mut rng);
+            }
+            if open || kind == Zone::City || (kind == Zone::Canyon && rng.chance(0.5)) {
+                self.bridge(rng.range(from + 100.0, to - 100.0), stone);
+            }
+            if kind == Zone::Sea && !night {
+                for _ in 0..7 {
+                    let s = rng.range(from + 150.0, to - 150.0);
+                    let x = self.way(s).x + rng.sign() * rng.range(35.0, 260.0);
+                    // Deep water all around
+                    if [(-12.0, 0.0), (12.0, 0.0), (0.0, -12.0), (0.0, 12.0)].iter().all(|d| self.height(x + d.0, s + d.1) < -3.0) {
+                        let sail = [Vec3::ONE, hex(0xffe0b0), hex(0xf08060)][rng.below(3)];
+                        self.put(Object { model: Model::Boat, pos: vec3(x, 0.0, -s), scale: Vec3::splat(rng.range(1.0, 1.6)), turn: rng.range(0.0, 6.28), tint: sail, solid: Solid::Round(3.5, 14.0) });
+                    }
+                }
+            }
+            if kind != Zone::City {
+                let mut s = from + rng.range(150.0, 400.0);
+                while s < to - 100.0 {
+                    let w = self.way(s);
+                    let x = w.x + rng.sign() * (w.half * rng.range(0.35, 0.6)).clamp(26.0, 60.0);
+                    self.flocks.push(vec3(x, self.surface(x, s) + 1.0, -s));
+                    s += rng.range(450.0, 800.0);
+                }
+            }
+        }
+        self.flocks.sort_by(|a, b| b.z.total_cmp(&a.z));
+    }
+
+    fn village(&mut self, s: f32, roofs: &[Vec3; 3], rng: &mut Rng) {
+        let w = self.way(s);
+        let mid = w.x + rng.sign() * (w.half * 0.6 + rng.range(20.0, 70.0));
+        let line = rng.range(0.0, 3.14);
+        for _ in 0..34 {
+            let (x, s) = (mid + rng.range(-52.0, 52.0), s + rng.range(-60.0, 60.0));
+            let w = self.way(s);
+            let h = self.height(x, s);
+            let steep = (self.height(x + 5.0, s) - self.height(x - 5.0, s)).abs().max((self.height(x, s + 5.0) - self.height(x, s - 5.0)).abs());
+            let free = (x - w.x).abs() > 24.0 && (x - w.river).abs() > w.river_half + 9.0 && !self.hits_object(vec3(x, h + 3.0, -s), 6.5);
+            if (3.5..70.0).contains(&h) && steep < 3.2 && free {
+                let turn = line + rng.below(2) as f32 * 1.57 + rng.range(-0.15, 0.15);
+                self.put(Object { model: Model::House, pos: vec3(x, h, -s), scale: Vec3::splat(rng.range(0.9, 1.35)), turn, tint: roofs[rng.below(3)], solid: Solid::Box(4.6, 9.0) });
+            }
+        }
+    }
+
+    /// From bank to bank, far below the way.
+    fn bridge(&mut self, s: f32, stone: Vec3) {
+        let w = self.way(s);
+        if w.river_half < 6.0 || w.river_half > 45.0 || self.height(w.river, s) > -0.5 {
+            return;
+        }
+        let n = ((w.river_half + 10.0) / 5.0).ceil() as i32;
+        for i in 0..n {
+            let x = w.river + (i as f32 + 0.5 - n as f32 / 2.0) * 10.0;
+            // Not where the ground covers it
+            if self.height(x, s) < 9.0 {
+                self.put(Object { model: Model::Arch, pos: vec3(x, 0.0, -s), scale: Vec3::ONE, turn: 0.0, tint: stone, solid: Solid::Box(5.0, 11.0) });
             }
         }
     }
@@ -956,6 +1066,20 @@ mod tests {
             let up = m.lamps.iter().filter(|l| l.dir.y > 0.0).count();
             assert!(up > 1 && m.lamps.len() - up > 20, "level {level}: {up} up, {} in all", m.lamps.len());
             assert!(m.lamps.windows(2).all(|w| w[0].pos.z >= w[1].pos.z));
+        }
+    }
+
+    #[test]
+    fn valleys_are_alive() {
+        for level in 0..4 {
+            let count = |m: &Map, model: Model| m.objects.iter().flatten().filter(|o| o.model == model).count();
+            let maps: Vec<Map> = (0..4).map(|seed| map(level, seed)).collect();
+            let sum = |model: Model| maps.iter().map(|m| count(m, model)).sum::<usize>();
+            println!("level {level}, four maps: {} houses, {} arches, {} boats, {} flocks, {} objects", sum(Model::House), sum(Model::Arch), sum(Model::Boat), maps.iter().map(|m| m.flocks.len()).sum::<usize>(), maps.iter().map(|m| m.objects.iter().flatten().count()).sum::<usize>());
+            assert!(sum(Model::House) > 30 && sum(Model::Arch) > 10 && (level == 3 || sum(Model::Boat) > 5));
+            for m in &maps {
+                assert!(m.flocks.len() > 8 && m.flocks.windows(2).all(|f| f[0].z >= f[1].z));
+            }
         }
     }
 
