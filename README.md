@@ -4,6 +4,16 @@ An arcade flight game in Rust and wgpu. You fly a space fighter towards the hori
 through canyons, over rivers and seas, past forests and space cities, to the gate at the
 end of the level. The look is a colourful 3D cartoon with real shadows.
 
+![A battleship has found the fighter with its search light](docs/battleship.jpg)
+
+| Emerald Valley | Sunset Archipelago |
+| --- | --- |
+| ![City with a river in Emerald Valley](docs/emerald-valley.jpg) | ![Battleship over the sea in Sunset Archipelago](docs/sunset-archipelago.jpg) |
+
+| Red Canyon | Neon Frost |
+| --- | --- |
+| ![Lava comes down a wall of the Red Canyon](docs/red-canyon.jpg) | ![Lightning over a neon city in Neon Frost](docs/neon-frost.jpg) |
+
 ## Play
 
 ```bash
@@ -83,3 +93,7 @@ Pictures without a window, for checking changes:
 ```bash
 ./target/release/canyonwing --level 4 --at 5000 --after 2 --screenshot out.png
 ```
+
+## Licence
+
+[MIT](LICENSE)
