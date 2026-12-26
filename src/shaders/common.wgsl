@@ -17,7 +17,7 @@ struct Globals {
     sky_low: vec4f,    // colour, snow line
     grass0: vec4f,     // colour, steps
     grass1: vec4f,
-    rock0: vec4f,
+    rock0: vec4f,      // colour, 1 for neon quarters
     rock1: vec4f,
     sand: vec4f,
     snow: vec4f,

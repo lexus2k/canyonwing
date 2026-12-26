@@ -23,6 +23,10 @@ pub struct Look {
     /// 0 day, 1 night: stars and lit windows.
     pub night: f32,
     pub planet: u32,
+    /// Brightness of the whole picture.
+    pub exposure: f32,
+    /// Every quarter of a city shines in a colour of its own, see `NEON`.
+    pub neon: bool,
 }
 
 pub struct Level {
@@ -58,6 +62,8 @@ pub struct Level {
     /// The pulse goes off by itself when a missile is close.
     pub auto_pulse: bool,
     pub desert: bool,
+    /// Lava comes down the canyon walls.
+    pub lava: bool,
 }
 
 /// Nobody flies higher than this. Mountains in canyon zones are taller.
@@ -87,6 +93,8 @@ pub fn levels() -> &'static [Level; 4] {
                     leaves: [0x3f9a3c, 0x5cb540, 0xe88fb0],
                     night: 0.0,
                     planet: 0xdceaf6,
+                    exposure: 0.55,
+                    neon: false,
                 },
                 length: 12000.0,
                 launchers: [1, 0, 1],
@@ -104,6 +112,7 @@ pub fn levels() -> &'static [Level; 4] {
                 enemy_reload: 2.6,
                 missiles: 8,
                 desert: false,
+                lava: false,
             },
             Level {
                 name: "Sunset Archipelago",
@@ -125,6 +134,8 @@ pub fn levels() -> &'static [Level; 4] {
                     leaves: [0x4f9a48, 0x86ac3e, 0xe8803a],
                     night: 0.25,
                     planet: 0xffd0c0,
+                    exposure: 0.55,
+                    neon: false,
                 },
                 length: 14000.0,
                 launchers: [2, 0, 1],
@@ -142,6 +153,7 @@ pub fn levels() -> &'static [Level; 4] {
                 enemy_reload: 2.1,
                 missiles: 8,
                 desert: false,
+                lava: false,
             },
             Level {
                 name: "Red Canyon",
@@ -163,6 +175,8 @@ pub fn levels() -> &'static [Level; 4] {
                     leaves: [0x4d9a58, 0x7fae48, 0xd8c04a],
                     night: 0.0,
                     planet: 0xf6e2c8,
+                    exposure: 0.55,
+                    neon: false,
                 },
                 length: 16000.0,
                 launchers: [2, 1, 2],
@@ -180,6 +194,7 @@ pub fn levels() -> &'static [Level; 4] {
                 enemy_reload: 1.7,
                 missiles: 10,
                 desert: true,
+                lava: true,
             },
             Level {
                 name: "Neon Frost",
@@ -191,9 +206,9 @@ pub fn levels() -> &'static [Level; 4] {
                     sun_power: 1.9,
                     sky_top: 0x0d1140,
                     sky_low: 0x7a4fb0,
-                    ambient: 0.62,
+                    ambient: 1.35,
                     grass: [0x4a7fa0, 0x7fb0c8],
-                    rock: [0x4a4a80, 0x6a62a0],
+                    rock: [0x5e5e9c, 0x8078bc],
                     sand: 0x9fb8d8,
                     snow: 0xe8f2ff,
                     snow_line: 95.0,
@@ -201,6 +216,8 @@ pub fn levels() -> &'static [Level; 4] {
                     leaves: [0x3aa098, 0x58c0b8, 0xc060e0],
                     night: 1.0,
                     planet: 0xb0a0ff,
+                    exposure: 0.76,
+                    neon: true,
                 },
                 length: 18000.0,
                 launchers: [2, 2, 2],
@@ -218,12 +235,16 @@ pub fn levels() -> &'static [Level; 4] {
                 enemy_reload: 1.35,
                 missiles: 12,
                 desert: false,
+                lava: false,
             },
         ]
     })
 }
 
 /// sRGB hex to linear.
+/// Blue, green, yellow, red. The shader has the same colours.
+pub const NEON: [u32; 4] = [0x3090ff, 0x30ff70, 0xffd020, 0xff3040];
+
 pub fn hex(c: u32) -> Vec3 {
     let f = |v: u32| ((v & 255) as f32 / 255.0).powf(2.2);
     vec3(f(c >> 16), f(c >> 8), f(c))

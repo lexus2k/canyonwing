@@ -408,6 +408,7 @@ impl Game {
         self.move_shots(dt);
         self.move_missiles(dt);
         self.move_seekers(dt);
+        self.steam(dt);
         self.move_effects(dt);
         self.place_camera(dt);
     }
@@ -816,7 +817,7 @@ impl Game {
                 let t = far / (190.0 - v.z * 0.6);
                 let miss = self.rng.dir() * far * 0.022;
                 // Ships shoot from guns all along the hull
-                let gun = if ship { e.pos + vec3(self.rng.range(-125.0, 125.0), -25.0, 25.0) } else { e.pos };
+                let gun = if ship { e.pos + vec3(self.rng.range(-100.0, 100.0), -20.0, 20.0) * SHIP_SIZE } else { e.pos };
                 // They only know where the search light points
                 let goal = if ship && !e.hunt.caught { e.hunt.at } else { p };
                 fire.push((gun, (goal + v * t + miss - gun) / t));
@@ -867,7 +868,7 @@ impl Game {
         }
         if e.kind == Foe::Battleship {
             for i in -5..=5 {
-                let at = e.pos + vec3(i as f32 * 33.0, self.rng.range(-12.0, 12.0), self.rng.range(-20.0, 30.0));
+                let at = e.pos + vec3(i as f32 * 27.0 * SHIP_SIZE, self.rng.range(-12.0, 12.0), self.rng.range(-20.0, 30.0));
                 self.explode(at, 3.2);
             }
             for k in 0..60 {
@@ -976,6 +977,26 @@ impl Game {
         let turn = self.rng.range(0.0, 6.28);
         let color = Vec3::splat(shade).extend(0.8);
         self.particles.push(Particle { pos, vel, life, span: life, size: (size, size * 2.6), color, kind: 1.0, turn, drag: 1.0, fall: 0.0 });
+    }
+
+    /// Where lava meets the river.
+    fn steam(&mut self, dt: f32) {
+        let s = self.distance();
+        for i in 0..self.map.lava.len() {
+            let f = self.map.lava[i];
+            if !(-30.0..900.0).contains(&(f.s - s)) || !self.rng.chance(dt * 7.0) {
+                continue;
+            }
+            let pos = vec3(f.end.x, 1.5, f.end.z - f.wind(f.end) + self.rng.range(-11.0, 11.0));
+            let vel = vec3(self.rng.range(-2.0, 2.0), self.rng.range(7.0, 12.0), 0.0);
+            self.puff_smoke(pos, vel, 2.6, 2.2, 0.85);
+            // Sparks where the fall hits the valley
+            if f.s - s < 500.0 {
+                let pos = f.foot - Vec3::Z * (f.wind(f.foot) + self.rng.range(-6.0, 6.0));
+                let vel = vec3(-f.side * self.rng.range(3.0, 14.0), self.rng.range(9.0, 24.0), self.rng.range(-7.0, 7.0));
+                self.particles.push(Particle { pos, vel, life: 1.5, span: 1.5, size: (0.75, 0.2), color: Vec4::new(2.2, 0.8, 0.15, 1.0), kind: 0.0, turn: 0.0, drag: 0.5, fall: 16.0 });
+            }
+        }
     }
 
     fn explode(&mut self, pos: Vec3, size: f32) {
@@ -1105,7 +1126,7 @@ impl Game {
             let sway = vec3((t).sin(), 0.0, (t * 0.73).cos()) * 0.22;
             let dir = (l.dir + sway).normalize();
             if dir.y > 0.0 {
-                beam(l.pos, dir, 420.0, 0.045, l.color * 1.2);
+                beam(l.pos, dir, 380.0, 0.04, l.color * 0.75);
                 continue;
             }
             let ground = self.map.surface(l.pos.x + dir.x * 50.0, -l.pos.z - dir.z * 50.0);
@@ -1221,6 +1242,11 @@ impl Game {
         lights.retain(|l| l.pos.distance(eye) < l.range + 1500.0);
         lights.sort_by(|a, b| weight(b).total_cmp(&weight(a)));
         lights.truncate(8);
+        for f in self.map.lava.iter().filter(|f| (-40.0..700.0).contains(&(f.s - s))) {
+            let flicker = 0.9 + 0.1 * (self.time * 5.0 + f.s).sin();
+            let pos = f.foot + vec3(-f.side * 16.0, 10.0, -f.wind(f.foot));
+            lights.push(Light { pos, range: 120.0, color: vec3(1.0, 0.32, 0.07) * 3.2 * flicker, cone: -2.0, dir: Vec3::Y, ring: 0.0 });
+        }
         self.spot_lights(&mut models, &mut lights, &mut glows);
         for d in &self.shards {
             models.push((Model::Shard, Instance::new(d.pos, d.turn, Vec3::splat(d.size), d.color, 0.0)));
@@ -1312,7 +1338,7 @@ impl Enemy {
     /// Whether something that moved from `a` to `b` came closer than `r`.
     fn touched(&self, a: Vec3, b: Vec3, r: f32) -> bool {
         let n = (a.distance(b) / 2.5).ceil().max(1.0) as usize;
-        self.pos.distance_squared(b) < 230.0 * 230.0 && (0..=n).any(|i| self.gap(a.lerp(b, i as f32 / n as f32)) < r)
+        self.pos.distance_squared(b) < 260.0 * 260.0 && (0..=n).any(|i| self.gap(a.lerp(b, i as f32 / n as f32)) < r)
     }
 }
 

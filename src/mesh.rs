@@ -26,7 +26,7 @@ macro_rules! models {
 }
 models!(
     Tree, TreeFar, Pine, PineFar, Palm, Cactus, Crystal, Rock, Tower, Needle, Twist, Saucer, Pyramid, Dome, Cloud, Fighter, Flame, Raider, Drone, Turret, Mine, Missile,
-    Bolt, Ring, Gate, Shard, Cross, Rocket, Launcher, Battleship, Beam
+    Bolt, Ring, Gate, Shard, Cross, Rocket, Launcher, Battleship, Beam, Steps, StepsFar, Twin, TwinFar, Drum, DrumFar, Cluster, ClusterFar, Crown
 );
 
 #[derive(Clone, Copy)]
@@ -302,6 +302,104 @@ pub fn build(model: Model) -> Vec<Vertex> {
             b.cuboid(vec3(0.0, 0.884, 0.0), vec3(0.75, 0.006, 0.75));
             b.p = paint(0x8894aa);
             b.lathe(Vec3::ZERO, 6, &[(0.88, 0.3), (0.93, 0.25), (0.935, 0.05), (1.12, 0.01)], false);
+        }
+        // Gets narrower in steps, with ribs up the walls
+        Model::Steps | Model::StepsFar => {
+            for (i, (low, high, r)) in [(0.0, 0.34, 0.95), (0.34, 0.6, 0.75), (0.6, 0.79, 0.55), (0.79, 0.91, 0.34)].into_iter().enumerate() {
+                let (mid, half) = ((low + high) / 2.0, (high - low) / 2.0);
+                b.p = paint([0xc8ccd8, 0xd4d8e2, 0xdee2ea, 0xe8ecf2][i]).windows().gloss(0.4);
+                b.cuboid(vec3(0.0, mid, 0.0), vec3(r, half, r));
+                b.p = paint(0x7c88a0).gloss(0.4);
+                for &k in if model == Model::Steps { &[-0.5, 0.0, 0.5][..] } else { &[] } {
+                    for side in [-1.0, 1.0] {
+                        b.cuboid(vec3(k * r, mid + 0.008, side * r), vec3(0.035, half, 0.035));
+                        b.cuboid(vec3(side * r, mid + 0.008, k * r), vec3(0.035, half, 0.035));
+                    }
+                }
+                b.p = if i % 2 == 0 { paint(0xffffff).tinted().glow(0.9) } else { paint(0x8894aa) };
+                b.cuboid(vec3(0.0, high, 0.0), vec3(r * 1.03, 0.005, r * 1.03));
+            }
+            b.p = paint(0x9fb0cc).gloss(0.7);
+            b.lathe(Vec3::ZERO, 6, &[(0.91, 0.2), (0.96, 0.1), (1.14, 0.01)], false);
+        }
+        // Two towers on one base, joined by bridges
+        Model::Twin | Model::TwinFar => {
+            b.p = paint(0x9aa8c0).windows().gloss(0.4);
+            b.cuboid(vec3(0.0, 0.05, 0.0), vec3(0.98, 0.05, 0.98));
+            for (x, high) in [(-0.52, 0.96), (0.52, 0.8)] {
+                b.p = paint(0xb4c4dc).windows().gloss(0.7);
+                b.cuboid(vec3(x, high / 2.0, 0.0), vec3(0.4, high / 2.0, 0.74));
+                b.p = paint(0xffffff).tinted().glow(0.9);
+                b.cuboid(vec3(x, high, 0.0), vec3(0.42, 0.005, 0.76));
+                b.cuboid(vec3(x * 1.79, high / 2.0, 0.0), vec3(0.015, high / 2.0, 0.05));
+                if model == Model::TwinFar {
+                    continue;
+                }
+                b.p = paint(0x707c94);
+                b.cuboid(vec3(x, high + 0.015, 0.25), vec3(0.22, 0.015, 0.25));
+                b.lathe(vec3(x, high, -0.4), 5, &[(0.0, 0.035), (0.13, 0.01)], false);
+            }
+            for y in [0.36, 0.62] {
+                b.p = paint(0xdfe8f4).windows().gloss(0.6);
+                b.cuboid(vec3(0.0, y, 0.0), vec3(0.14, 0.022, 0.3));
+                b.p = paint(0xffffff).tinted().glow(1.0);
+                b.cuboid(vec3(0.0, y - 0.025, 0.0), vec3(0.14, 0.003, 0.32));
+            }
+        }
+        // Round, with balconies and a landing place on the roof
+        Model::Drum | Model::DrumFar => {
+            b.p = paint(0xc4d0e0).windows().gloss(0.6);
+            b.lathe(Vec3::ZERO, 10, &[(0.0, 0.8), (0.7, 0.8)], false);
+            b.p = paint(0xa8b8d0).windows().gloss(0.7);
+            b.lathe(Vec3::ZERO, 10, &[(0.7, 0.62), (0.93, 0.62)], false);
+            for (i, y) in [0.14, 0.28, 0.42, 0.56, 0.7].into_iter().enumerate() {
+                // From afar only the shining ones are seen
+                if i % 2 == 1 && model == Model::DrumFar {
+                    continue;
+                }
+                b.p = if i % 2 == 0 { paint(0xffffff).tinted().glow(0.8) } else { paint(0x7f8ca6) };
+                b.lathe(Vec3::ZERO, 10, &[(y - 0.006, 0.84), (y, 0.94), (y + 0.006, 0.94)], false);
+            }
+            b.p = paint(0x66728a);
+            b.lathe(Vec3::ZERO, 12, &[(0.93, 0.5), (0.96, 0.86), (0.97, 0.86)], false);
+            b.p = paint(0xffffff).tinted().glow(1.0);
+            b.lathe(Vec3::ZERO, 12, &[(0.963, 0.88), (0.968, 0.88)], false);
+            b.lathe(Vec3::ZERO, 8, &[(0.97, 0.3), (0.973, 0.3)], false);
+        }
+        // Four blocks of different height side by side, with things on their roofs
+        Model::Cluster | Model::ClusterFar => {
+            for (i, (x, z, high, r)) in [(-0.44, -0.4, 0.95, 0.5), (0.46, -0.46, 0.7, 0.46), (0.42, 0.44, 0.84, 0.44), (-0.5, 0.5, 0.52, 0.42)].into_iter().enumerate() {
+                b.p = paint([0xc0ccde, 0xd8dee8, 0xa4b4cc, 0xccd4e0][i]).windows().gloss(0.5);
+                b.cuboid(vec3(x, high / 2.0, z), vec3(r, high / 2.0, r));
+                b.p = if i == 0 || i == 3 { paint(0xffffff).tinted().glow(0.9) } else { paint(0x8894aa) };
+                b.cuboid(vec3(x, high, z), vec3(r * 1.04, 0.005, r * 1.04));
+                if model == Model::ClusterFar {
+                    continue;
+                }
+                b.p = paint(0x6c7890);
+                b.cuboid(vec3(x - 0.12, high + 0.014, z), vec3(0.16, 0.014, 0.2));
+                b.lathe(vec3(x + 0.2, high, z + 0.12), 6, &[(0.0, 0.1), (0.035, 0.1), (0.045, 0.03)], false);
+            }
+            b.lathe(vec3(-0.44, 0.95, -0.4), 5, &[(0.0, 0.04), (0.15, 0.008)], false);
+        }
+        // Rooms that stick out half way up, and an open frame on top
+        Model::Crown => {
+            b.p = paint(0xaebcd4).windows().gloss(0.7);
+            b.cuboid(vec3(0.0, 0.42, 0.0), vec3(0.72, 0.42, 0.72));
+            b.p = paint(0xe0e6f0).windows().gloss(0.4);
+            b.cuboid(vec3(0.0, 0.05, 0.0), vec3(0.95, 0.05, 0.95));
+            b.cuboid(vec3(0.16, 0.38, 0.0), vec3(0.78, 0.05, 0.5));
+            b.cuboid(vec3(0.0, 0.6, -0.16), vec3(0.5, 0.05, 0.78));
+            b.p = paint(0x76839c).gloss(0.5);
+            for (x, z) in [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)] {
+                b.cuboid(vec3(x * 0.72, 0.49, z * 0.72), vec3(0.06, 0.49, 0.06));
+            }
+            b.p = paint(0xffffff).tinted().glow(1.0);
+            b.cuboid(vec3(0.0, 0.87, 0.0), vec3(0.3, 0.03, 0.3));
+            for d in [-0.72, 0.72] {
+                b.cuboid(vec3(d, 0.985, 0.0), vec3(0.07, 0.007, 0.79));
+                b.cuboid(vec3(0.0, 0.985, d), vec3(0.65, 0.007, 0.07));
+            }
         }
         Model::Needle => {
             b.p = paint(0xdfe8f4).windows().gloss(0.6);

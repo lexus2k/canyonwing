@@ -460,7 +460,10 @@ impl Renderer {
                 for c in 0..n {
                     let h = map.heights[r * n + c];
                     let e = map.extra[r * n + c];
-                    let extra = [byte(e[0]), byte(e[1]), byte(-h / 32.0), 0];
+                    // There is no city beside lava: a small city share marks the ground it flows over
+                    let (lava, off) = map.lava_at(map.xs[c], START + r as f32 * ROW);
+                    let city = if lava { 0.2 } else { e[1] };
+                    let extra = [byte(e[0]), byte(city), byte(-h / 32.0), off.map_or(0, |d| byte(0.5 + d / 136.0))];
                     ground.push(GroundVertex { pos: [map.xs[c], h, -(START + r as f32 * ROW)], normal: normal(r, c).into(), extra });
                 }
             }
@@ -500,6 +503,10 @@ impl Renderer {
                 let far = match o.model {
                     Model::Tree => Model::TreeFar,
                     Model::Pine => Model::PineFar,
+                    Model::Steps => Model::StepsFar,
+                    Model::Twin => Model::TwinFar,
+                    Model::Drum => Model::DrumFar,
+                    Model::Cluster => Model::ClusterFar,
                     m => m,
                 };
                 match part.last_mut() {
@@ -557,9 +564,10 @@ impl Renderer {
 
         let t = &self.targets;
         let aspect = self.aspect();
+        let exposure = self.land.as_ref().map_or(0.55, |l| l.level.look.exposure);
         for (i, (b, _, step)) in t.steps.iter().enumerate() {
             let last = i == t.steps.len() - 1;
-            let v = [step[0], step[1], if last { f.boost } else { 0.0 }, f.hurt, aspect, f.white, f.time, 0.0];
+            let v = [step[0], step[1], if last { f.boost } else { 0.0 }, f.hurt, aspect, f.white, f.time, exposure];
             self.queue.write_buffer(b, 0, bytemuck::cast_slice(&v));
         }
         // Bright parts, blur across and down, the same again smaller, then everything together
@@ -627,7 +635,7 @@ impl Renderer {
             sky_top: hex(l.sky_top).extend(l.night),
             sky_low: hex(l.sky_low).extend(l.snow_line),
             grass: l.grass.map(|c| hex(c).extend(land.level.steps)),
-            rock: l.rock.map(|c| hex(c).extend(0.0)),
+            rock: l.rock.map(|c| hex(c).extend(l.neon as i32 as f32)),
             sand: hex(l.sand).extend(0.0),
             snow: hex(l.snow).extend(0.0),
             water: l.water.map(|c| hex(c).extend(0.0)),

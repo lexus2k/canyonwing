@@ -3,7 +3,7 @@
 //! `s` is the distance flown; in the world it is -z. A canyon path is laid out first and
 //! the mountains are raised around it, so there is always a way through.
 
-use crate::level::{CEILING, Level, hex, levels};
+use crate::level::{NEON, CEILING, Level, hex, levels};
 use crate::mesh::Model;
 use crate::util::{Noise, Rng, lerp, smoothstep};
 use glam::{Vec3, vec3};
@@ -88,7 +88,7 @@ pub enum Foe {
 /// Battleships fly across the route. Half the length, height and width.
 pub const SHIP: Vec3 = vec3(150.0 * SHIP_SIZE, 30.0 * SHIP_SIZE, 52.0 * SHIP_SIZE);
 /// The model is 300 long.
-pub const SHIP_SIZE: f32 = 1.25;
+pub const SHIP_SIZE: f32 = 1.45;
 pub const SHIP_SPEED: f32 = 12.0;
 /// Ships appear this far ahead, hidden by the haze.
 pub const SHIP_SEEN: f32 = 3150.0;
@@ -108,6 +108,20 @@ pub struct Lamp {
     /// Where it points on average; upwards for search lights.
     pub dir: Vec3,
     pub phase: f32,
+}
+
+/// A stream of lava that comes down a canyon wall and ends in the river.
+#[derive(Clone, Copy, Debug)]
+pub struct Lava {
+    /// Distance along the route.
+    pub s: f32,
+    /// Which wall: -1 left, 1 right.
+    pub side: f32,
+    /// How far from the river it begins.
+    pub reach: f32,
+    /// Where it meets the water, and the foot of the wall.
+    pub end: Vec3,
+    pub foot: Vec3,
 }
 
 pub struct Map {
@@ -131,6 +145,7 @@ pub struct Map {
     pub ships: Vec<(Vec3, f32)>,
     pub gifts: Vec<(Gift, Vec3)>,
     pub lamps: Vec<Lamp>,
+    pub lava: Vec<Lava>,
     /// Bird's eye picture: one column per row of ground, `PICTURE` pixels high.
     pub picture: Vec<[u8; 4]>,
 }
@@ -150,6 +165,51 @@ fn columns() -> Vec<f32> {
         right.push(x);
     }
     right.iter().rev().map(|x| -x).chain([0.0]).chain(right.iter().copied()).collect()
+}
+
+impl Lava {
+    /// How far the stream winds to the side at some place; the shader knows the same curve.
+    pub fn wind(&self, p: Vec3) -> f32 {
+        let down = p.y + p.x * self.side;
+        (down / 23.0 + self.s * 0.7).sin() * 7.0 + (down / 9.7 + self.s * 1.3).sin() * 2.2
+    }
+}
+
+/// Streets and blocks are bent: from the ground to an even grid. The shader does the same.
+fn grid(x: f32, s: f32) -> (f32, f32) {
+    (x + bend(s), s + 22.0 * (x / 170.0).sin())
+}
+
+fn bend(s: f32) -> f32 {
+    24.0 * (s / 190.0).sin() + 10.0 * (s / 83.0 + 1.0).sin()
+}
+
+/// And back.
+fn ungrid(u: f32, v: f32) -> (f32, f32) {
+    let (mut x, mut s) = (u, v);
+    for _ in 0..12 {
+        (x, s) = (u - bend(s), v - 22.0 * (x / 170.0).sin());
+    }
+    (x, s)
+}
+
+/// The same numbers as `hash` in the shaders.
+fn hash(x: f32, y: f32) -> f32 {
+    let (a, b) = ((x * 0.1031).rem_euclid(1.0), (y * 0.1130).rem_euclid(1.0));
+    let d = a * (b + 33.33) + b * (a + 33.33);
+    let (a, b) = (a + d, b + d);
+    ((a + b) * a * 7.13).rem_euclid(1.0)
+}
+
+/// Blocks of the city without houses.
+fn park(i: i32, j: i32) -> bool {
+    hash(i as f32 + 0.5, j as f32 + 0.5) < 0.16
+}
+
+/// Which colour of `NEON` a place in the even grid has: quarters of five by five blocks.
+fn quarter(u: f32, v: f32) -> usize {
+    let size = 5.0 * BLOCK;
+    ((u / size).floor() + 2.0 * (v / size).floor()).rem_euclid(4.0) as usize
 }
 
 impl Map {
@@ -186,10 +246,11 @@ impl Map {
             }
         });
 
-        let mut m = Map { level, seed, length: l.length, xs, rows, heights, extra, ways, zones, objects: vec![], foes: vec![], ships: vec![], gifts: vec![], lamps: vec![], picture: vec![] };
+        let mut m = Map { level, seed, length: l.length, xs, rows, heights, extra, ways, zones, objects: vec![], foes: vec![], ships: vec![], gifts: vec![], lamps: vec![], lava: vec![], picture: vec![] };
         m.shade();
         progress.store(75, Ordering::Relaxed);
         m.objects = vec![vec![]; (rows - 1) / CHUNK];
+        m.pour_lava(l);
         m.plant(l, noise, &mixes, &mut rng);
         m.build_cities(l, &mixes, &mut rng);
         progress.store(88, Ordering::Relaxed);
@@ -288,6 +349,59 @@ impl Map {
         }
     }
 
+    /// A few falls in every canyon; own random numbers, so the rest of a map stays as it was.
+    fn pour_lava(&mut self, l: &Level) {
+        if !l.lava {
+            return;
+        }
+        let mut rng = Rng::new(self.seed.wrapping_mul(389) ^ 0x1a7a);
+        for (i, &(from, kind)) in self.zones.iter().enumerate() {
+            let to = self.zones.get(i + 1).map_or(self.length, |z| z.0);
+            let mut s = from + rng.range(180.0, 350.0);
+            while kind == Zone::Canyon && s < to - 150.0 {
+                let mut side = rng.sign();
+                for _ in 0..2 {
+                    if let Some(f) = self.fall(s, side) {
+                        self.lava.push(f);
+                        break;
+                    }
+                    side = -side;
+                }
+                s += rng.range(380.0, 620.0);
+            }
+        }
+    }
+
+    /// None where the wall is too low.
+    fn fall(&self, s: f32, side: f32) -> Option<Lava> {
+        // The shader works out this place again: on a row, an even one for the left wall
+        let s = (((s / ROW - side.max(0.0)) / 2.0).round() * 2.0 + side.max(0.0)) * ROW;
+        let w = self.way(s);
+        let at = |o: f32| {
+            let x = w.river + side * (w.river_half + o);
+            vec3(x, self.height(x, s), -s)
+        };
+        let find = |h: f32| (0..100).map(|i| i as f32 * 3.0).find(|&o| at(o).y > h);
+        let reach = find(125.0)?;
+        Some(Lava { s, side, reach: reach + 20.0, end: at(0.0), foot: at(find(28.0)?) })
+    }
+
+    /// Whether lava may flow here, and how far along the route its middle is away. The distance
+    /// reaches further than the lava, for the space between the points of the ground.
+    pub fn lava_at(&self, x: f32, s: f32) -> (bool, Option<f32>) {
+        let i = self.lava.partition_point(|f| f.s < s - 64.0);
+        let Some(f) = self.lava.get(i).filter(|f| f.s <= s + 64.0) else { return (false, None) };
+        let w = self.way(f.s);
+        let o = (x - w.river) * f.side - w.river_half;
+        ((s - f.s).abs() <= 50.0 && (-14.0..f.reach).contains(&o), Some(s - f.s))
+    }
+
+    /// Too hot for anything to stand there.
+    fn burnt(&self, x: f32, s: f32) -> bool {
+        let (lava, off) = self.lava_at(x, s);
+        lava && off.is_some_and(|d| d.abs() < 36.0)
+    }
+
     fn plant(&mut self, l: &Level, noise: Noise, mixes: &[[f32; 6]], rng: &mut Rng) {
         let patch = Noise(noise.0 ^ 77);
         let leaves = l.look.leaves.map(hex);
@@ -303,7 +417,7 @@ impl Map {
                 }
                 let h = self.height(x, s);
                 let steep = (self.height(x + 5.0, s) - self.height(x - 5.0, s)).abs().max((self.height(x, s + 5.0) - self.height(x, s - 5.0)).abs()) / 10.0;
-                if h < 2.5 || h > 330.0 || steep > 0.9 {
+                if h < 2.5 || h > 330.0 || steep > 0.9 || self.burnt(x, s) {
                     continue;
                 }
                 let size = rng.range(0.7, 1.35);
@@ -334,35 +448,76 @@ impl Map {
 
     fn build_cities(&mut self, l: &Level, mixes: &[[f32; 6]], rng: &mut Rng) {
         let accents = if l.desert { [0xffb060, 0x60ffe0, 0xff6040] } else { [0x40e0ff, 0xff50c0, 0xffd060] }.map(hex);
+        // More kinds of houses, with their own random numbers
+        let mut own = Rng::new(self.seed.wrapping_mul(613) ^ 0x5e1f);
         for j in (START / BLOCK) as i32..((self.rows as f32 * ROW + START) / BLOCK) as i32 - 1 {
-            let s = (j as f32 + 0.5) * BLOCK;
-            let city = mixes[((s - START) / ROW) as usize][4];
             for i in -12i32..12 {
-                let x = (i as f32 + 0.5) * BLOCK;
-                if city < 0.6 || !rng.chance(0.82) {
+                let (x, s) = ungrid((i as f32 + 0.5) * BLOCK, (j as f32 + 0.5) * BLOCK);
+                if mixes[(((s - START) / ROW).max(0.0) as usize).min(self.rows - 1)][4] < 0.6 {
                     continue;
                 }
-                let wide = rng.range(13.0, 23.0);
-                let clear = [-BLOCK / 2.0, 0.0, BLOCK / 2.0].iter().all(|d| {
-                    let w = self.way(s + d);
-                    let free = (w.half * 0.55).max(32.0) + wide;
-                    (x - w.x).abs() > free && (x - w.side).abs() > free && (x - w.river).abs() > w.river_half + 14.0 + wide
-                });
-                let low = [-1.0, 0.0, 1.0].iter().map(|d| self.height(x + d * wide, s)).fold(f32::MAX, f32::min);
-                if !clear || low < 2.0 {
-                    continue;
-                }
-                let high = 45.0 + 170.0 * rng.f().powf(1.6);
-                let tint = accents[rng.below(3)];
-                let (model, scale, solid) = match rng.below(6) {
-                    0 => (Model::Dome, Vec3::splat(wide), Solid::Round(wide * 0.9, wide * 0.8)),
-                    1 => (Model::Needle, vec3(wide, high * 1.2, wide), Solid::Round(wide * 0.35, high * 1.2)),
-                    2 => (Model::Saucer, vec3(wide, high * 0.7, wide), Solid::Round(wide, high * 0.7)),
-                    3 => (Model::Pyramid, vec3(wide, wide * 2.2, wide), Solid::Box(wide * 0.72, wide * 1.8)),
-                    4 => (Model::Twist, vec3(wide * 0.8, high, wide * 0.8), Solid::Round(wide * 0.8, high)),
-                    _ => (Model::Tower, vec3(wide * 0.85, high, wide * 0.85), Solid::Box(wide * 0.8, high)),
+                let free = |m: &Map, x: f32, s: f32, wide: f32| {
+                    let clear = [-BLOCK / 2.0, 0.0, BLOCK / 2.0].iter().all(|d| {
+                        let w = m.way(s + d);
+                        let free = (w.half * 0.55).max(32.0) + wide;
+                        (x - w.x).abs() > free && (x - w.side).abs() > free && (x - w.river).abs() > w.river_half + 14.0 + wide
+                    });
+                    let low = [-1.0, 0.0, 1.0].iter().map(|d| m.height(x + d * wide, s)).fold(f32::MAX, f32::min);
+                    (clear && low >= 2.0).then_some(low)
                 };
-                self.put(Object { model, pos: vec3(x, low - 1.5, -s), scale, turn: 0.0, tint, solid });
+                if park(i, j) {
+                    let tree = if l.desert { Model::Palm } else if l.look.night > 0.5 { Model::Pine } else { Model::Tree };
+                    for _ in 0..5 {
+                        let (x, s, size) = (x + own.range(-23.0, 23.0), s + own.range(-23.0, 23.0), own.range(0.8, 1.3));
+                        if let Some(low) = free(self, x, s, 3.0) {
+                            let tint = hex(l.look.leaves[own.below(2)]) * own.range(0.8, 1.2);
+                            self.put(Object { model: tree, pos: vec3(x, low - 0.3, -s), scale: Vec3::splat(size), turn: own.range(0.0, 6.28), tint, solid: Solid::Round(1.8 * size, 10.0 * size) });
+                        }
+                    }
+                    continue;
+                }
+                // One house, or two smaller ones at opposite corners of the block
+                let wide = rng.range(13.0, 23.0);
+                let pair = own.chance(0.3);
+                let corner = own.sign();
+                // High and low quarters
+                let tall = 0.55 + 0.95 * smoothstep(-0.4, 0.5, Noise(self.seed as u32 ^ 0x77).at(x / 260.0, s / 260.0));
+                for k in 0..if pair { 2 } else { 1 } {
+                    let wide = if pair { own.range(9.5, 13.0) } else { wide };
+                    let room = 27.0 - wide;
+                    let (x, s) = if pair {
+                        let d = if k == 0 { -14.0 } else { 14.0 };
+                        (x + d, s + d * corner)
+                    } else {
+                        (x + own.range(-room, room), s + own.range(-room, room))
+                    };
+                    let Some(low) = free(self, x, s, wide) else { continue };
+                    let high = ((45.0 + 170.0 * rng.f().powf(1.6)) * tall).clamp(28.0, 225.0) * if pair { 0.85 } else { 1.0 };
+                    let pick = rng.below(3);
+                    let tint = if l.look.neon { hex(NEON[quarter(grid(x, s).0, grid(x, s).1)]) } else { accents[pick] };
+                    let kind = if pair { 5 } else { rng.below(6) };
+                    let (model, scale, solid) = match kind {
+                        0 => (Model::Dome, Vec3::splat(wide), Solid::Round(wide * 0.9, wide * 0.8)),
+                        1 => (Model::Needle, vec3(wide, high * 1.2, wide), Solid::Round(wide * 0.35, high * 1.2)),
+                        2 => (Model::Saucer, vec3(wide, high * 0.7, wide), Solid::Round(wide, high * 0.7)),
+                        3 => (Model::Pyramid, vec3(wide, wide * 2.2, wide), Solid::Box(wide * 0.72, wide * 1.8)),
+                        4 => (Model::Twist, vec3(wide * 0.8, high, wide * 0.8), Solid::Round(wide * 0.8, high)),
+                        _ => (Model::Tower, vec3(wide * 0.85, high, wide * 0.85), Solid::Box(wide * 0.8, high)),
+                    };
+                    let (model, scale, solid) = if model == Model::Tower || own.chance(0.3) {
+                        let (w, d) = (wide * own.range(0.75, 0.95), wide * own.range(0.75, 0.95));
+                        let kind = [Model::Tower, Model::Steps, Model::Twin, Model::Drum, Model::Cluster, Model::Crown][own.below(6)];
+                        match kind {
+                            Model::Drum => (kind, vec3(w, high, w), Solid::Round(w, high)),
+                            _ => (kind, vec3(w, high, d), Solid::Box(w.max(d), high)),
+                        }
+                    } else {
+                        (model, scale, solid)
+                    };
+                    // In line with the bent street
+                    let turn = ((bend(s + 1.0) - bend(s - 1.0)) / 2.0).atan();
+                    self.put(Object { model, pos: vec3(x, low - 1.5, -s), scale, turn, tint, solid });
+                }
             }
         }
     }
@@ -372,10 +527,11 @@ impl Map {
     fn light_cities(&mut self) {
         let mut rng = Rng::new(self.seed.wrapping_mul(977) ^ 0x11a3);
         let colors = [0xfff0d0, 0x90dcff, 0xffc880, 0xff90d8].map(hex);
+        let neon = levels()[self.level].look.neon;
         let mut lamps = vec![];
         for o in self.objects.iter().flatten() {
             let (Solid::Box(wide, high) | Solid::Round(wide, high)) = o.solid;
-            if !matches!(o.model, Model::Tower | Model::Saucer | Model::Twist | Model::Dome | Model::Pyramid) {
+            if !matches!(o.model, Model::Tower | Model::Saucer | Model::Twist | Model::Dome | Model::Pyramid | Model::Steps | Model::Twin | Model::Drum | Model::Cluster | Model::Crown) {
                 continue;
             }
             let w = self.way(-o.pos.z);
@@ -384,9 +540,12 @@ impl Map {
                 // On the wall towards the route, pointing down at the street
                 let pos = o.pos + vec3(to.signum() * (wide + 1.5), (high * 0.85).min(58.0), 0.0);
                 let dir = vec3(to.signum() * rng.range(0.45, 0.9), -1.0, rng.range(-0.4, 0.4)).normalize();
-                lamps.push(Lamp { pos, color: colors[rng.below(4)], dir, phase: rng.range(0.0, 6.28) });
+                let (u, v) = grid(o.pos.x, -o.pos.z);
+                let pick = colors[rng.below(4)];
+                let color = if neon { hex(NEON[quarter(u, v)]).lerp(Vec3::ONE, 0.12) } else { pick };
+                lamps.push(Lamp { pos, color, dir, phase: rng.range(0.0, 6.28) });
             }
-            if to.abs() < 600.0 && rng.chance(0.09) {
+            if to.abs() < 600.0 && rng.chance(0.03) {
                 lamps.push(Lamp { pos: o.pos + Vec3::Y * high, color: colors[rng.below(2)], dir: vec3(rng.range(-0.25, 0.25), 1.0, rng.range(-0.1, 0.3)).normalize(), phase: rng.range(0.0, 6.28) });
             }
         }
@@ -421,7 +580,7 @@ impl Map {
                         let w = self.way(at);
                         let x = (0..12).map(|i| w.x + side * w.half * (0.55 + i as f32 * 0.06)).find(|&x| {
                             let h = self.height(x, at);
-                            h > 3.0 && h < 60.0 && !self.hits_object(vec3(x, h + 4.0, -at), 6.0)
+                            h > 3.0 && h < 60.0 && !self.burnt(x, at) && !self.hits_object(vec3(x, h + 4.0, -at), 6.0)
                         });
                         if let Some(x) = x {
                             self.foes.push((Foe::Turret, vec3(x, self.height(x, at), -at)));
@@ -795,8 +954,42 @@ mod tests {
         for level in 0..4 {
             let m = map(level, 1);
             let up = m.lamps.iter().filter(|l| l.dir.y > 0.0).count();
-            assert!(up > 5 && m.lamps.len() - up > 20, "level {level}: {up} up, {} in all", m.lamps.len());
+            assert!(up > 1 && m.lamps.len() - up > 20, "level {level}: {up} up, {} in all", m.lamps.len());
             assert!(m.lamps.windows(2).all(|w| w[0].pos.z >= w[1].pos.z));
+        }
+    }
+
+    #[test]
+    fn the_bent_city_grid_can_be_undone() {
+        for i in -40..40 {
+            for j in 0..60 {
+                let (u, v) = (i as f32 * 21.0, j as f32 * 290.0);
+                let (x, s) = ungrid(u, v);
+                let (a, b) = grid(x, s);
+                assert!((a - u).abs() < 0.05 && (b - v).abs() < 0.05, "{u} {v} became {a} {b}");
+            }
+        }
+        let parks = (-12..12).flat_map(|i| (0..200).map(move |j| (i, j))).filter(|&(i, j)| park(i, j)).count();
+        assert!((500..1000).contains(&parks), "{parks} of 4800 blocks are parks");
+    }
+
+    #[test]
+    fn lava_flows_down_the_walls_of_the_red_canyon() {
+        for level in 0..4 {
+            for seed in 0..4 {
+                let m = map(level, seed);
+                assert_eq!(m.lava.is_empty(), !levels()[level].lava, "level {level} seed {seed}");
+                assert!(m.lava.windows(2).all(|w| w[0].s + 120.0 < w[1].s), "sorted and apart");
+                for f in &m.lava {
+                    let top = m.way(f.s);
+                    let x = top.river + f.side * (top.river_half + f.reach - 21.0);
+                    assert_eq!(m.lava_at(x, f.s), (true, Some(0.0)));
+                    assert_eq!((f.s / ROW).rem_euclid(2.0), f.side.max(0.0), "the shader finds the side by this");
+                    assert!(m.height(x, f.s) > 100.0, "{f:?}: {}", m.height(x, f.s));
+                    assert!(f.end.y < 12.0, "{f:?} ends at the river");
+                    assert!(!m.lava_at(top.river - f.side * 40.0, f.s).0, "one wall only");
+                }
+            }
         }
     }
 

@@ -11,6 +11,81 @@ fn vs_ground(@location(0) p: vec3f, @location(1) n: vec3f, @location(2) extra: v
     return Ground(g.view_proj * vec4f(p, 1.0), p, n, extra);
 }
 
+// Bent streets, see `grid` in map.rs
+fn grid(q: vec2f) -> vec2f {
+    return vec2f(q.x + 24.0 * sin(q.y / 190.0) + 10.0 * sin(q.y / 83.0 + 1.0), q.y + 22.0 * sin(q.x / 170.0));
+}
+
+// Colour of a quarter: blue, green, yellow or red; `quarter` in map.rs and `NEON` in level.rs
+fn neon(q: vec2f) -> vec3f {
+    let c = floor(q / 350.0);
+    let k = c.x + 2.0 * c.y;
+    let i = k - 4.0 * floor(k / 4.0);
+    if i < 0.5 {
+        return vec3f(0.05, 0.32, 1.0);
+    } else if i < 1.5 {
+        return vec3f(0.04, 1.0, 0.18);
+    } else if i < 2.5 {
+        return vec3f(1.0, 0.66, 0.03);
+    }
+    return vec3f(1.0, 0.05, 0.07);
+}
+
+struct Lava {
+    light: vec3f,
+    burnt: f32,
+    // Slope of the raised banks along the route
+    lean: f32,
+}
+
+// A stream of lava. `off` is about how far along the route its middle is away
+fn lava(p: vec3f, off: f32) -> Lava {
+    let s = -p.z;
+    // Falls stand on rows of ten metres: even ones on the left wall, odd ones on the right
+    let row = round((s - off) / 10.0);
+    let side = select(-1.0, 1.0, abs(row - 2.0 * floor(row / 2.0)) > 0.5);
+    let own = row * 10.0;
+    let down = p.y + p.x * side;
+    let t = g.eye.w;
+    // Winds down the wall; `Lava::wind` in map.rs
+    let mid = sin(down / 23.0 + own * 0.7) * 7.0 + sin(down / 9.7 + own * 1.3) * 2.2;
+    // Parts around an island of rock and joins again
+    let island = 58.0 + 26.0 * hash(vec2f(row, 5.0));
+    let split = smoothstep(26.0, 9.0, abs(p.y - island));
+    let a = s - own - mid;
+    let d = select(a + 9.5 * split, a - 9.5 * split, a > 0.0);
+    // Wide in the valley, a point at the spring
+    let valley = 1.0 - smoothstep(8.0, 45.0, p.y);
+    let wide = mix(7.0, 12.0, valley) * (1.0 - 0.38 * split) * smoothstep(126.0, 104.0, p.y);
+    let bank = 1.0 - abs(d) / max(2.0 * wide, 0.01) + (noise(vec2f(s / 3.6, down / 6.0)) - 0.5) * 0.26;
+
+    var o: Lava;
+    o.burnt = smoothstep(0.02, 0.30, bank);
+    o.lean = sign(d) * -1.1 * smoothstep(0.05, 0.28, bank) * (1.0 - smoothstep(0.40, 0.47, bank));
+    let melt = smoothstep(0.45, 0.49, bank);
+    let middle = smoothstep(0.48, 0.95, bank);
+    // Moves down the wall fast and through the valley slowly
+    let flow = p.y / 13.0 + p.x * side / 7.0 + t * 0.8;
+    let warp = noise(vec2f(s / 6.0, flow * 0.6 + t * 0.15));
+    let streak = noise(vec2f(s / 2.8 + warp * 1.8, flow * 0.6 + middle * 0.4));
+    // From time to time a hotter wave comes down
+    let wave = smoothstep(0.72, 1.0, sin(flow * 0.55 + own));
+    let heat = clamp(0.26 + 0.50 * middle + (streak - 0.5) * 0.9 + 0.25 * wave, 0.0, 1.0);
+    var tone = mix(vec3f(0.70, 0.06, 0.01), vec3f(1.5, 0.27, 0.03), smoothstep(0.26, 0.36, heat));
+    tone = mix(tone, vec3f(2.1, 0.80, 0.11), smoothstep(0.55, 0.64, heat));
+    tone = mix(tone, vec3f(2.6, 1.75, 0.55), smoothstep(0.86, 0.94, heat));
+    // Crust: dark plates that drift along, with glowing cracks between them. Little on the wall,
+    // much in the valley and at the banks
+    let q = vec2f(s / 4.6 + warp * 0.8, flow * 1.15);
+    let crack = min(abs(noise(q) - 0.5), abs(noise(q * 1.3 + 31.0) - 0.5));
+    let cover = mix(0.24, 0.72, valley) + 0.30 * (1.0 - middle) - 0.25 * wave;
+    let plate = smoothstep(0.035, 0.075, crack) * smoothstep(-0.06, 0.06, cover - noise(q * 0.55 + 9.0));
+    tone = mix(tone, vec3f(0.10, 0.018, 0.012) + vec3f(0.5, 0.07, 0.01) * smoothstep(0.13, 0.05, crack), plate);
+    let rim = smoothstep(0.30, 0.46, bank) * (1.0 - melt);
+    o.light = tone * melt + vec3f(0.45, 0.07, 0.01) * rim;
+    return o;
+}
+
 @fragment
 fn fs_ground(i: Ground) -> @location(0) vec4f {
     let p = i.p;
@@ -42,22 +117,52 @@ fn fs_ground(i: Ground) -> @location(0) vec4f {
     var glow = vec3f(0.0);
     let paved = smoothstep(0.45, 0.6, i.extra.y) * smoothstep(0.85, 0.93, smooth_n.y) * smoothstep(4.0, 5.0, p.y);
     if paved > 0.0 {
-        let q = abs(fract(vec2f(p.x, -p.z) / 70.0) - 0.5) * 70.0;
-        let edge = 35.0 - max(q.x, q.y);
-        let street = 1.0 - smoothstep(5.0, 5.6, edge);
-        let line = smoothstep(5.0, 5.4, edge) * (1.0 - smoothstep(6.0, 6.4, edge));
-        let tiles = 0.92 + 0.08 * step(0.5, hash(floor(p.xz / 7.0)));
-        let plaza = mix(vec3f(0.50, 0.54, 0.62), g.grass0.rgb, 0.2) * tiles;
-        c = mix(c, mix(plaza, vec3f(0.10, 0.12, 0.17), street), paved);
-        glow = vec3f(0.15, 0.75, 1.0) * line * paved * (0.35 + 1.3 * g.sky_top.a);
+        let k = grid(vec2f(p.x, -p.z)) / 70.0;
+        let cell = floor(k);
+        let line = floor(k + 0.5);
+        let d = abs(k - line) * 70.0;
+        // Avenues, streets and lanes; where a street is missing, blocks are joined
+        let size = vec2f(hash(vec2f(line.x, 3.7)), hash(vec2f(line.y, 8.3)));
+        let half_wide = 2.6 + 1.6 * step(vec2f(0.4), size) + 3.4 * step(vec2f(0.8), size);
+        let there = vec2f(hash(vec2f(line.x + 0.3, cell.y)), hash(vec2f(cell.x, line.y + 0.6)));
+        let gap = select(vec2f(50.0), d - half_wide, (there > vec2f(0.3)) | (size > vec2f(0.8)));
+        let edge = min(gap.x, gap.y);
+        let street = 1.0 - smoothstep(0.0, 0.6, edge);
+        let kerb = smoothstep(0.0, 0.4, edge) * (1.0 - smoothstep(0.9, 1.3, edge));
+        // Every block has its own pavement; some are parks, see `park` in map.rs
+        let own = hash(cell + 0.5);
+        let tone = fract(own * 23.0);
+        var plaza = mix(vec3f(0.20, 0.23, 0.29), vec3f(0.34, 0.31, 0.28), step(0.4, tone));
+        plaza = mix(plaza, vec3f(0.27, 0.33, 0.33), step(0.75, tone));
+        plaza *= 0.95 + 0.1 * small;
+        let to_mid = length(k - cell - 0.5) * 70.0;
+        if own < 0.16 {
+            let path = 1.0 - smoothstep(1.3, 1.9, min(abs(to_mid - 15.0), abs((k.x - cell.x) - (k.y - cell.y)) * 49.0));
+            plaza = mix(green, plaza * 1.2, path);
+        } else if own > 0.86 {
+            // Rings around a round place
+            plaza *= 1.0 + 0.35 * step(0.5, fract(to_mid / 9.0)) * step(to_mid, 27.0);
+        }
+        c = mix(c, mix(plaza, vec3f(0.07, 0.08, 0.11), street), paved);
+        let shine = select(vec3f(0.15, 0.75, 1.0), neon(k * 70.0), g.rock0.a > 0.5);
+        glow = shine * (kerb * step(0.35, max(size.x, size.y)) + g.rock0.a * 0.10 * (1.0 - street)) * paved * (0.22 + 1.4 * g.sky_top.a);
         // Traffic lights moving along the streets
-        let along = select(-p.z, p.x, q.y > q.x);
-        let car = step(0.93, noise(vec2f(along / 6.0 + g.eye.w * 5.0, floor((p.x - p.z) / 70.0) * 3.7)));
-        glow += vec3f(1.0, 0.75, 0.4) * car * paved * (1.0 - smoothstep(0.6, 1.1, abs(edge - 2.0))) * (0.6 + g.sky_top.a);
+        let up = gap.x < gap.y;
+        let along = select(k.x, k.y, up) * 70.0;
+        let lane = select(line.y + 0.5, line.x, up);
+        let car = step(0.93, noise(vec2f(along / 6.0 + g.eye.w * 5.0, lane * 3.7)));
+        glow += vec3f(1.0, 0.75, 0.4) * car * paved * street * (1.0 - smoothstep(0.6, 1.1, abs(edge + 1.6))) * (0.6 + g.sky_top.a);
+    }
+    var bumpy = n;
+    if i.extra.w > 0.02 && i.extra.y > 0.1 && p.y > -3.0 {
+        let l = lava(p, (i.extra.w - 0.5) * 136.0);
+        c = mix(c, vec3f(0.05, 0.036, 0.036) * (0.7 + 0.6 * small), l.burnt);
+        glow += l.light;
+        bumpy = normalize(n + vec3f(0.0, 0.0, l.lean));
     }
     // Slow shadows of clouds
     let cloud = 1.0 - 0.32 * smoothstep(0.50, 0.62, fbm(p.xz / 620.0 + g.eye.w * 0.004)) * (1.0 - g.sky_top.a);
-    return vec4f(fog(lit(c, n, p, i.extra.x * cloud, snow * 0.15) + glow, p), 1.0);
+    return vec4f(fog(lit(c, bumpy, p, i.extra.x * cloud, snow * 0.15) + glow, p), 1.0);
 }
 
 // ---------------------------------------------------------------- water, on the same grid
@@ -101,6 +206,30 @@ struct Thing {
     @location(3) mat: vec4f,
     @location(4) local: vec3f,
     @location(5) flash: f32,
+    // Style of a building, the same all over it: size of a window with its frame and half share of
+    // the glass; colour of the wall and every how many floors one has no windows; share of warm light
+    @location(6) @interpolate(flat) pane: vec4f,
+    @location(7) @interpolate(flat) wall: vec4f,
+    @location(8) @interpolate(flat) warm: f32,
+}
+
+fn style(o: ptr<function, Thing>, own: f32) {
+    let k = fract(own * 13.0);
+    if k > 0.8 {
+        (*o).pane = vec4f(5.6, 5.6, 0.44, 0.38); // large panes
+    } else if k > 0.55 {
+        (*o).pane = vec4f(2.7, 9.0, 0.24, 0.43); // tall slits
+    } else if k > 0.3 {
+        (*o).pane = vec4f(9.0, 4.4, 0.49, 0.24); // long bands
+    }
+    // Walls of steel, sandstone, dark glass or copper green
+    let tone = fract(own * 37.0);
+    var wall = vec3f(1.0);
+    wall = select(wall, vec3f(1.05, 0.86, 0.68), tone > 0.3);
+    wall = select(wall, vec3f(0.42, 0.48, 0.62), tone > 0.55);
+    wall = select(wall, vec3f(0.66, 0.92, 0.88), tone > 0.8);
+    (*o).wall = vec4f(wall, 6.0 + floor(fract(own * 71.0) * 9.0));
+    (*o).warm = 0.15 + 0.8 * fract(own * 91.0);
 }
 
 @vertex
@@ -121,6 +250,13 @@ fn vs_model(
     o.mat = mat;
     o.local = w - vec3f(r0.w, r1.w, r2.w);
     o.flash = tint.a;
+    o.pane = vec4f(3.2, 4.2, 0.36, 0.28);
+    o.wall = vec4f(1.0, 1.0, 1.0, 1000.0);
+    o.warm = 0.6;
+    // Not for battleships: their place changes
+    if mat.z > 0.5 && r1.w < 80.0 {
+        style(&o, hash(floor(vec2f(r0.w, r2.w) * 0.37)));
+    }
     return o;
 }
 
@@ -133,15 +269,16 @@ fn fs_model(i: Thing) -> @location(0) vec4f {
     var glow = i.color * i.mat.x * 2.6;
     if i.mat.z > 0.5 && abs(n.y) < 0.75 {
         let side = normalize(vec3f(n.z, 0.0, -n.x));
-        let q = vec2f(dot(i.local, side) / 3.2 + 0.5, i.local.y / 4.2);
+        base *= i.wall.rgb;
+        let q = vec2f(dot(i.local, side) / i.pane.x + 0.5, i.local.y / i.pane.y);
         let cell = floor(q);
         let f = abs(fract(q) - 0.5);
         let near = 1.0 - smoothstep(500.0, 1300.0, far);
-        let pane = mix(0.45, step(f.x, 0.36) * step(f.y, 0.28), near);
+        let pane = mix(0.45, step(f.x, i.pane.z) * step(f.y, i.pane.w), near) * (1.0 - step(i.wall.w - 1.0, cell.y % i.wall.w));
         let on = step(mix(0.80, 0.42, g.sky_top.a), hash(cell + floor(n.xz * 3.0) * 17.0));
         base = mix(base, vec3f(0.09, 0.16, 0.27), pane * 0.8);
         gloss = mix(gloss * 0.3, 1.0, pane);
-        glow += mix(vec3f(1.0, 0.72, 0.36), vec3f(0.35, 0.8, 1.0), step(0.6, hash(cell.yx + 5.0))) * pane * on * mix(0.35, 1.7, g.sky_top.a);
+        glow += mix(vec3f(1.0, 0.72, 0.36), vec3f(0.35, 0.8, 1.0), step(i.warm, hash(cell.yx + 5.0))) * pane * on * mix(0.35, 1.7, g.sky_top.a);
     }
     // Floodlights at the foot of the city buildings; battleships have windows too, but fly far above
     if i.mat.z > 0.5 && i.p.y - i.local.y < 80.0 {
@@ -150,6 +287,10 @@ fn fs_model(i: Thing) -> @location(0) vec4f {
         var tone = vec3f(1.0, 0.62, 0.28);
         tone = select(tone, vec3f(0.25, 0.75, 1.0), k > 0.4);
         tone = select(tone, vec3f(1.0, 0.30, 0.75), k > 0.75);
+        if g.rock0.a > 0.5 {
+            let at = i.p.xz - i.local.xz;
+            tone = neon(grid(vec2f(at.x, -at.y)));
+        }
         let side = normalize(vec3f(n.z, 0.001, -n.x));
         let fan = 0.55 + 0.45 * cos(dot(i.local, side) * 0.75);
         glow += tone * (base * 0.8 + 0.06) * exp(-max(i.local.y - 1.5, 0.0) / (11.0 + 8.0 * fan)) * (0.4 + 0.6 * fan) * mix(0.35, 2.3, g.sky_top.a);
