@@ -429,7 +429,7 @@ impl App {
 
 fn empty() -> Frame {
     let camera = crate::render::Camera { eye: glam::Vec3::ZERO, look: glam::Vec3::NEG_Z, up: glam::Vec3::Y, fov: 60.0 };
-    Frame { camera, time: 0.0, models: vec![], puffs: vec![], boost: 0.0, hurt: 0.0, white: 0.0 }
+    Frame { camera, time: 0.0, models: vec![], puffs: vec![], lights: vec![], boost: 0.0, hurt: 0.0, white: 0.0 }
 }
 
 /// Builds a map and makes sure it can be flown; otherwise takes the next number.

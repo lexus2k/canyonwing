@@ -26,7 +26,7 @@ macro_rules! models {
 }
 models!(
     Tree, TreeFar, Pine, PineFar, Palm, Cactus, Crystal, Rock, Tower, Needle, Twist, Saucer, Pyramid, Dome, Cloud, Fighter, Flame, Raider, Drone, Turret, Mine, Missile,
-    Bolt, Ring, Gate, Shard, Cross, Rocket, Launcher, Battleship
+    Bolt, Ring, Gate, Shard, Cross, Rocket, Launcher, Battleship, Beam
 );
 
 #[derive(Clone, Copy)]
@@ -436,6 +436,12 @@ pub fn build(model: Model) -> Vec<Vertex> {
             b.ball(vec3(0.0, 3.2, 0.0), Vec3::splat(0.6), 6, 4, true);
         }
         Model::Battleship => battleship(&mut b),
+        // A cone of light from the origin along -z, one long and one wide
+        Model::Beam => {
+            b.p = paint(0xffffff).tinted();
+            let ring = |z: f32| (0..20).map(|i| vec3((i as f32 / 20.0 * TAU).cos() * -z, (i as f32 / 20.0 * TAU).sin() * -z, z)).collect::<Vec<_>>();
+            b.loft(&[ring(-0.02), ring(-0.5), ring(-1.0)], true, false);
+        }
         Model::Mine => {
             b.p = paint(0x4c5468).gloss(0.5);
             b.ball(Vec3::ZERO, Vec3::splat(1.9), 10, 6, false);

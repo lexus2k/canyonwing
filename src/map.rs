@@ -100,6 +100,16 @@ pub enum Gift {
     Points,
 }
 
+/// A spot light on a city building.
+#[derive(Clone, Copy, Debug)]
+pub struct Lamp {
+    pub pos: Vec3,
+    pub color: Vec3,
+    /// Where it points on average; upwards for search lights.
+    pub dir: Vec3,
+    pub phase: f32,
+}
+
 pub struct Map {
     pub level: usize,
     pub seed: u64,
@@ -120,6 +130,7 @@ pub struct Map {
     /// Apart from the others because they are seen from far away.
     pub ships: Vec<(Vec3, f32)>,
     pub gifts: Vec<(Gift, Vec3)>,
+    pub lamps: Vec<Lamp>,
     /// Bird's eye picture: one column per row of ground, `PICTURE` pixels high.
     pub picture: Vec<[u8; 4]>,
 }
@@ -175,7 +186,7 @@ impl Map {
             }
         });
 
-        let mut m = Map { level, seed, length: l.length, xs, rows, heights, extra, ways, zones, objects: vec![], foes: vec![], ships: vec![], gifts: vec![], picture: vec![] };
+        let mut m = Map { level, seed, length: l.length, xs, rows, heights, extra, ways, zones, objects: vec![], foes: vec![], ships: vec![], gifts: vec![], lamps: vec![], picture: vec![] };
         m.shade();
         progress.store(75, Ordering::Relaxed);
         m.objects = vec![vec![]; (rows - 1) / CHUNK];
@@ -183,6 +194,7 @@ impl Map {
         m.build_cities(l, &mixes, &mut rng);
         progress.store(88, Ordering::Relaxed);
         m.place_foes(l, &mut rng);
+        m.light_cities();
         m.paint(l);
         progress.store(100, Ordering::Relaxed);
         m
@@ -353,6 +365,33 @@ impl Map {
                 self.put(Object { model, pos: vec3(x, low - 1.5, -s), scale, turn: 0.0, tint, solid });
             }
         }
+    }
+
+    /// Spot lights on the houses along the route and search lights on their roofs.
+    /// Uses its own random numbers, so the rest of a map stays as it was.
+    fn light_cities(&mut self) {
+        let mut rng = Rng::new(self.seed.wrapping_mul(977) ^ 0x11a3);
+        let colors = [0xfff0d0, 0x90dcff, 0xffc880, 0xff90d8].map(hex);
+        let mut lamps = vec![];
+        for o in self.objects.iter().flatten() {
+            let (Solid::Box(wide, high) | Solid::Round(wide, high)) = o.solid;
+            if !matches!(o.model, Model::Tower | Model::Saucer | Model::Twist | Model::Dome | Model::Pyramid) {
+                continue;
+            }
+            let w = self.way(-o.pos.z);
+            let to = w.x - o.pos.x;
+            if to.abs() < 330.0 && rng.chance(0.55) {
+                // On the wall towards the route, pointing down at the street
+                let pos = o.pos + vec3(to.signum() * (wide + 1.5), (high * 0.85).min(58.0), 0.0);
+                let dir = vec3(to.signum() * rng.range(0.45, 0.9), -1.0, rng.range(-0.4, 0.4)).normalize();
+                lamps.push(Lamp { pos, color: colors[rng.below(4)], dir, phase: rng.range(0.0, 6.28) });
+            }
+            if to.abs() < 600.0 && rng.chance(0.09) {
+                lamps.push(Lamp { pos: o.pos + Vec3::Y * high, color: colors[rng.below(2)], dir: vec3(rng.range(-0.25, 0.25), 1.0, rng.range(-0.1, 0.3)).normalize(), phase: rng.range(0.0, 6.28) });
+            }
+        }
+        lamps.sort_by(|a, b| b.pos.z.total_cmp(&a.pos.z));
+        self.lamps = lamps;
     }
 
     fn place_foes(&mut self, l: &Level, rng: &mut Rng) {
@@ -748,6 +787,16 @@ mod tests {
                 }
             }
             assert!(ships >= 6, "level {level}: only {ships} ships on six maps");
+        }
+    }
+
+    #[test]
+    fn cities_have_lamps_of_every_kind() {
+        for level in 0..4 {
+            let m = map(level, 1);
+            let up = m.lamps.iter().filter(|l| l.dir.y > 0.0).count();
+            assert!(up > 5 && m.lamps.len() - up > 20, "level {level}: {up} up, {} in all", m.lamps.len());
+            assert!(m.lamps.windows(2).all(|w| w[0].pos.z >= w[1].pos.z));
         }
     }
 

@@ -4,13 +4,17 @@
 use crate::level::{CEILING, Level, hex, levels};
 use crate::map::{Foe, Gift, Map, SHIP, SHIP_SEEN, SHIP_SIZE, SHIP_SPEED, SIDE, VIEW};
 use crate::mesh::Model;
-use crate::render::{Camera, Frame, Instance, Puff};
+use crate::render::{Camera, Frame, Instance, LIGHTS, Light, Puff};
 use crate::sound::Sfx;
 use crate::util::{Rng, lerp, smoothstep};
-use glam::{EulerRot, Quat, Vec3, Vec4, vec3};
+use glam::{EulerRot, Quat, Vec2, Vec3, Vec4, vec2, vec3};
 use std::sync::Arc;
 
 const BULLET_SPEED: f32 = 620.0;
+/// Seconds an explosion lights its surroundings.
+const BLAST: f32 = 0.6;
+/// Place of the search light below a battleship.
+const HUNTER: Vec3 = vec3(0.0, -32.0 * SHIP_SIZE, 12.0 * SHIP_SIZE);
 const RELOAD: f32 = 0.085;
 /// Seconds until the pulse is ready again, and how far it reaches.
 const PULSE_TIME: f32 = 9.0;
@@ -21,6 +25,11 @@ const MAX_HEADING: f32 = 1.08;
 const TURN_RATE: f32 = 1.75;
 /// Fastest climb and dive: metres up per metre forward.
 const MAX_CLIMB: f32 = 0.52;
+/// The search light of a battleship: metres wide per metre of distance, how far it searches,
+/// and how fast it moves sideways while it searches and while it follows the fighter.
+const HUNT_OPEN: f32 = 0.045;
+const HUNT_RANGE: f32 = 1100.0;
+const HUNT_SPEED: (f32, f32) = (80.0, 34.0);
 const LOCK_RANGE: f32 = 900.0;
 /// Pauses after a crash before the next fighter starts.
 const WRECK_TIME: f32 = 2.6;
@@ -79,6 +88,77 @@ pub struct Enemy {
     age: f32,
     reload: f32,
     phase: f32,
+    hunt: Hunt,
+}
+
+/// The search light of a battleship that looks for the fighter.
+#[derive(Default)]
+struct Hunt {
+    /// Where it points: sideways from the route, and height.
+    aim: Vec2,
+    at: Vec3,
+    caught: bool,
+    /// Follows `caught` softly, for the colour.
+    heat: f32,
+    /// Seconds without seeing the fighter, then seconds until it can be caught again.
+    lost: f32,
+    wait: f32,
+}
+
+impl Hunt {
+    /// True when it has just caught the fighter.
+    fn search(&mut self, from: Vec3, p: Vec3, flying: bool, t: f32, map: &Map, dt: f32) -> bool {
+        let ahead = p.z - from.z;
+        let active = flying && (70.0..HUNT_RANGE).contains(&ahead);
+        let z = from.z + ahead.clamp(70.0, HUNT_RANGE);
+        let w = map.way(-z);
+        let want = if !active {
+            vec2((t * 0.7).sin() * 90.0, map.surface(w.x + self.aim.x, -z))
+        } else if self.caught {
+            vec2(p.x - w.x, p.y)
+        } else {
+            // Swings across the route, more or less around the fighter
+            vec2((p.x - w.x) * 0.7 + (t * 1.3).sin() * (w.half * 0.8).min(60.0), p.y + (t * 0.9).sin() * 14.0)
+        };
+        let most = if self.caught { HUNT_SPEED.1 } else { HUNT_SPEED.0 } * dt;
+        self.aim += (want - self.aim).clamp_length_max(most);
+        self.at = vec3(w.x + self.aim.x, self.aim.y, z);
+        self.heat += (self.caught as i32 as f32 - self.heat) * (1.0 - (-9.0 * dt).exp());
+
+        let dir = (self.at - from).normalize();
+        let d = p - from;
+        let along = d.dot(dir);
+        let inside = active && (d - dir * along).length() < along * HUNT_OPEN && open_view(map, from, p);
+        self.wait -= dt;
+        self.lost = if inside { 0.0 } else { self.lost + dt };
+        if self.caught && self.lost > 0.35 {
+            self.caught = false;
+            self.wait = 1.5;
+        }
+        let new = inside && !self.caught && self.wait <= 0.0;
+        self.caught |= new;
+        new
+    }
+}
+
+/// No mountain between two points.
+fn open_view(map: &Map, a: Vec3, b: Vec3) -> bool {
+    (1..24).all(|i| {
+        let q = a.lerp(b, i as f32 / 24.0);
+        q.y > map.surface(q.x, -q.z)
+    })
+}
+
+/// Light of an explosion, a shot or the pulse; fades quickly.
+struct Glare {
+    pos: Vec3,
+    vel: Vec3,
+    life: f32,
+    span: f32,
+    range: f32,
+    color: Vec3,
+    /// Runs outwards as a ring.
+    ring: bool,
 }
 
 struct Shot {
@@ -161,6 +241,7 @@ pub struct Game {
     alarm: f32,
     particles: Vec<Particle>,
     shards: Vec<Shard>,
+    glares: Vec<Glare>,
     clouds: Vec<(Vec3, f32, f32)>,
     gifts: Vec<(Gift, Vec3, bool)>,
     next_foe: usize,
@@ -221,6 +302,7 @@ impl Game {
             alarm: 0.0,
             particles: vec![],
             shards: vec![],
+            glares: vec![],
             clouds,
             gifts,
             next_foe: 0,
@@ -410,6 +492,8 @@ impl Game {
             let aim = self.aim(at, turn);
             self.shots.push(Shot { pos: at, vel: aim * BULLET_SPEED + vec3(0.0, 0.0, vel.z), life: 1.5, ours: true });
             self.flash(at, 1.6, vec3(0.5, 0.9, 1.0));
+            // In front of the nose, so it falls on the rock and not on the fighter
+            self.glare(at + aim * 26.0, vel, 0.08, 170.0, vec3(0.3, 0.8, 1.0) * 4.5);
             self.sounds.push(Sfx::Gun);
         }
         if input.missile {
@@ -483,6 +567,7 @@ impl Game {
             let color = Vec4::new(0.35, 0.9, 1.3, 1.0);
             self.particles.push(Particle { pos: p, vel: self.player.vel, life, span: life, size: (4.0, size), color, kind: 2.0, turn: 0.0, drag: 0.0, fall: 0.0 });
         }
+        self.glares.push(Glare { pos: p, vel: self.player.vel, life: 0.7, span: 0.7, range: PULSE_RANGE, color: vec3(0.25, 0.8, 1.2) * 5.0, ring: true });
         let near = |x: Vec3| x.distance(p) < PULSE_RANGE;
         self.shots.retain(|s| s.ours || !near(s.pos));
         let gone: Vec<Vec3> = self.seekers.iter().map(|s| s.pos).filter(|&x| near(x)).collect();
@@ -639,7 +724,7 @@ impl Game {
         let phase = self.rng.range(0.0, 6.28);
         // Fighters come from above
         let pos = if kind == Foe::Fighter { at + vec3(0.0, 160.0, 0.0) } else { at };
-        self.enemies.push((self.next_id, Enemy { kind, pos, vel: Vec3::ZERO, hp, flash: 0.0, home: at, side: 1.0, age: 0.0, reload: self.rng.range(0.6, 1.0) * self.level.enemy_reload, phase }));
+        self.enemies.push((self.next_id, Enemy { kind, pos, vel: Vec3::ZERO, hp, flash: 0.0, home: at, side: 1.0, age: 0.0, reload: self.rng.range(0.6, 1.0) * self.level.enemy_reload, phase, hunt: Hunt::default() }));
         self.next_id += 1;
     }
 
@@ -668,6 +753,7 @@ impl Game {
         let mut fire = vec![];
         let mut launch = vec![];
         let mut bumps = vec![];
+        let mut spotted = false;
         for (id, e) in &mut self.enemies {
             e.age += dt;
             e.flash = (e.flash - dt * 7.0).max(0.0);
@@ -696,6 +782,7 @@ impl Game {
                 Foe::Battleship => {
                     e.home.x += e.side * SHIP_SPEED * dt;
                     e.pos = e.home + Vec3::Y * (e.age * 0.4 + e.phase).sin() * 2.5;
+                    spotted |= e.hunt.search(e.pos + HUNTER, p, flying, e.age + e.phase, &self.map, dt);
                 }
                 Foe::Mine => e.pos.y = e.home.y + (e.age * 1.3 + e.phase).sin() * 5.0,
             }
@@ -721,17 +808,27 @@ impl Game {
             }
             let ship = e.kind == Foe::Battleship;
             if e.kind != Foe::Mine && e.reload <= 0.0 && d.z > 70.0 && far < if ship { 800.0 } else { 620.0 } {
-                e.reload = self.level.enemy_reload * self.rng.range(0.8, 1.3) * if ship { 0.5 } else { 1.0 };
+                e.reload = self.level.enemy_reload * self.rng.range(0.8, 1.3) * match (ship, e.hunt.caught) {
+                    (false, _) => 1.0,
+                    (_, true) => 0.3,
+                    (_, false) => 0.8,
+                };
                 let t = far / (190.0 - v.z * 0.6);
                 let miss = self.rng.dir() * far * 0.022;
                 // Ships shoot from guns all along the hull
                 let gun = if ship { e.pos + vec3(self.rng.range(-125.0, 125.0), -25.0, 25.0) } else { e.pos };
-                fire.push((gun, (p + v * t + miss - gun) / t));
+                // They only know where the search light points
+                let goal = if ship && !e.hunt.caught { e.hunt.at } else { p };
+                fire.push((gun, (goal + v * t + miss - gun) / t));
             }
+        }
+        if spotted {
+            self.sounds.push(Sfx::Alarm);
         }
         for (from, vel) in fire {
             self.shots.push(Shot { pos: from + vel.normalize() * 4.0, vel, life: 4.0, ours: false });
             self.flash(from, 4.0, vec3(1.0, 0.5, 0.2));
+            self.glare(from, Vec3::ZERO, 0.12, 90.0, vec3(1.0, 0.45, 0.15) * 4.0);
             self.sounds.push(Sfx::EnemyGun);
         }
         for from in launch {
@@ -864,6 +961,10 @@ impl Game {
         self.particles.push(Particle { pos, vel, life: 0.07, span: 0.07, size: (size, size * 0.4), color: color.extend(1.0), kind: 0.0, turn: 0.0, drag: 0.0, fall: 0.0 });
     }
 
+    fn glare(&mut self, pos: Vec3, vel: Vec3, life: f32, range: f32, color: Vec3) {
+        self.glares.push(Glare { pos, vel, life, span: life, range, color, ring: false });
+    }
+
     fn sparks(&mut self, pos: Vec3, color: Vec3) {
         for _ in 0..7 {
             let vel = self.rng.dir() * self.rng.range(10.0, 34.0);
@@ -881,6 +982,12 @@ impl Game {
         let far = pos.distance(self.player.pos);
         self.sounds.push(Sfx::Blast((1.0 - far / 900.0).clamp(0.1, 1.0) * size.min(1.6)));
         self.shake += (1.0 - far / 160.0).max(0.0) * size * 0.6;
+        // Explosions side by side share one light
+        let range = 150.0 * size.sqrt();
+        match self.glares.iter_mut().find(|g| !g.ring && g.span == BLAST && g.span - g.life < 0.08 && g.pos.distance(pos) < 70.0) {
+            Some(g) => g.range = (g.range + 25.0).max(range).min(420.0),
+            None => self.glare(pos, Vec3::ZERO, BLAST, range, vec3(1.0, 0.55, 0.22) * 8.0),
+        }
         self.particles.push(Particle { pos, vel: Vec3::ZERO, life: 0.35, span: 0.35, size: (26.0 * size, 10.0 * size), color: Vec4::new(1.0, 0.75, 0.4, 1.2), kind: 0.0, turn: 0.0, drag: 0.0, fall: 0.0 });
         self.particles.push(Particle { pos, vel: Vec3::ZERO, life: 0.6, span: 0.6, size: (3.0, 34.0 * size), color: Vec4::new(1.0, 0.8, 0.6, 0.8), kind: 2.0, turn: 0.0, drag: 0.0, fall: 0.0 });
         for i in 0..(24.0 * size) as usize {
@@ -907,6 +1014,11 @@ impl Game {
             p.vel.y -= p.fall * dt;
             p.pos += p.vel * dt;
             p.life > 0.0
+        });
+        self.glares.retain_mut(|g| {
+            g.life -= dt;
+            g.pos += g.vel * dt;
+            g.life > 0.0
         });
         let extra = self.particles.len().saturating_sub(3000);
         self.particles.drain(..extra);
@@ -958,6 +1070,11 @@ impl Game {
         self.camera = Camera { eye: at + shake * dt.min(1.0) * 20.0, look: look + shake, up, fov: 60.0 + 15.0 * p.boost };
     }
 
+    /// True while the search light of a battleship holds the fighter.
+    pub fn spotted(&self) -> bool {
+        self.phase == Phase::Flying && self.enemies.iter().any(|(_, e)| e.hunt.caught)
+    }
+
     /// True if the ground ahead is close.
     pub fn pull_up(&self) -> bool {
         self.phase == Phase::Flying
@@ -970,6 +1087,55 @@ impl Game {
     /// A point far along the line of fire.
     pub fn sight(&self, far: f32) -> Vec3 {
         self.player.pos + self.attitude() * Vec3::NEG_Z * far
+    }
+
+    /// Beams of the city lamps and of the battleships, and the light where they hit.
+    fn spot_lights(&self, models: &mut Vec<(Model, Instance)>, lights: &mut Vec<Light>, glows: &mut Vec<Puff>) {
+        let eye = self.camera.eye;
+        let night = self.level.look.night;
+        let mut spots = vec![];
+        let mut hunters = vec![];
+        let mut beam = |pos: Vec3, dir: Vec3, long: f32, open: f32, color: Vec3| {
+            let wide = long * open;
+            models.push((Model::Beam, Instance::new(pos, Quat::from_rotation_arc(Vec3::NEG_Z, dir), vec3(wide, wide, long), color * (0.13 + 0.17 * night), long)));
+        };
+        let from = self.map.lamps.partition_point(|l| l.pos.z > eye.z + 40.0);
+        for l in self.map.lamps[from..].iter().take_while(|l| l.pos.z > eye.z - 1500.0) {
+            let t = self.time * 0.45 + l.phase;
+            let sway = vec3((t).sin(), 0.0, (t * 0.73).cos()) * 0.22;
+            let dir = (l.dir + sway).normalize();
+            if dir.y > 0.0 {
+                beam(l.pos, dir, 420.0, 0.045, l.color * 1.2);
+                continue;
+            }
+            let ground = self.map.surface(l.pos.x + dir.x * 50.0, -l.pos.z - dir.z * 50.0);
+            let long = ((l.pos.y - ground) / -dir.y).clamp(8.0, 140.0);
+            beam(l.pos, dir, long * 1.15, 0.27, l.color * 1.6);
+            spots.push(Light { pos: l.pos, range: long * 2.2, color: l.color * (1.6 + 3.4 * night), cone: 0.965, dir, ring: 0.0 });
+        }
+        for (_, e) in self.enemies.iter().filter(|(_, e)| e.kind == Foe::Battleship) {
+            let pos = e.pos + HUNTER;
+            let dir = (e.hunt.at - pos).normalize();
+            let color = vec3(0.75, 0.9, 1.0).lerp(vec3(1.0, 0.12, 0.08), e.hunt.heat);
+            // On to the ground behind the fighter
+            let far = e.hunt.at.distance(pos);
+            let long = (0..40).map(|i| far + i as f32 * 25.0).find(|&l| (pos + dir * l).y < self.map.surface(pos.x + dir.x * l, -pos.z - dir.z * l)).unwrap_or(far + 1000.0);
+            // From inside, the beam would paint the whole picture
+            let d = eye - pos;
+            let off = (d - dir * d.dot(dir)).length() / d.dot(dir).max(1.0) / HUNT_OPEN;
+            beam(pos, dir, long * 1.3, HUNT_OPEN, color * lerp(0.4, 9.0, smoothstep(0.9, 3.5, off)));
+            // The lens; dazzles when it points this way
+            let glare = 1.0 - smoothstep(0.5, 6.0, off);
+            glows.push(Puff { pos: pos + (eye - pos).normalize() * 12.0, size: 24.0 + 55.0 * glare, color: (color * (1.3 + 0.9 * glare)).extend(1.0), kind: [0.0; 4] });
+            hunters.push(Light { pos, range: long * 2.0, color: color * (3.0 + 3.0 * night + 2.0 * e.hunt.heat), cone: (1.0 + HUNT_OPEN * HUNT_OPEN).sqrt().recip(), dir, ring: 0.0 });
+        }
+        spots.retain(|l| l.pos.distance_squared(eye) < 900.0 * 900.0);
+        spots.sort_by(|a, b| a.pos.distance_squared(eye).total_cmp(&b.pos.distance_squared(eye)));
+        // The hunters matter for the play: no other light may push them out
+        hunters.append(lights);
+        *lights = hunters;
+        lights.append(&mut spots);
+        lights.truncate(LIGHTS);
     }
 
     pub fn frame(&self) -> Frame {
@@ -1020,12 +1186,42 @@ impl Game {
             let size = if shot.ours { vec3(0.9, 0.9, 1.3) } else { vec3(3.2, 3.2, 1.0) };
             models.push((Model::Bolt, Instance::new(shot.pos, Quat::from_rotation_arc(Vec3::NEG_Z, shot.vel.normalize()), size, color, 0.0)));
         }
+        let mut lights = vec![];
+        let mut fires: Vec<(Vec3, Vec3, f32, Vec3)> = vec![];
         for m in &self.missiles {
+            let back = -m.vel.normalize();
+            fires.push((m.pos + back * 2.6, back, 1.0, vec3(1.0, 0.62, 0.25)));
             models.push((Model::Missile, Instance::new(m.pos, Quat::from_rotation_arc(Vec3::NEG_Z, m.vel.normalize()), Vec3::splat(1.3), one, 0.0)));
         }
         for m in &self.seekers {
+            let back = -m.vel.normalize();
+            fires.push((m.pos + back * 4.2, back, 1.7, vec3(1.0, 0.25, 0.30)));
             models.push((Model::Missile, Instance::new(m.pos, Quat::from_rotation_arc(Vec3::NEG_Z, m.vel.normalize()), Vec3::splat(2.2), one, 0.0)));
         }
+        // Burning tails light the ground, the canyon walls and the fighter
+        let mut glows = vec![];
+        for (i, &(at, back, size, color)) in fires.iter().enumerate() {
+            let flicker = 0.88 + 0.12 * (self.time * 71.0 + i as f32 * 2.0).sin();
+            lights.push(Light { pos: at + back * 3.0, range: 75.0 * size.sqrt(), color: color * 5.0 * flicker, cone: -2.0, dir: back, ring: 0.0 });
+            let turn = Quat::from_rotation_arc(Vec3::Z, back);
+            models.push((Model::Flame, Instance::new(at, turn, vec3(size, size, size * 1.3 * flicker), color, 0.0)));
+            glows.push(Puff { pos: at + back * 1.5, size: 6.5 * size * flicker, color: (color * 1.1).extend(0.8), kind: [0.0; 4] });
+        }
+        for g in &self.glares {
+            let left = g.life / g.span;
+            if g.ring {
+                let ring = g.range * (1.0 - left).sqrt();
+                lights.push(Light { pos: g.pos, range: ring + 25.0, color: g.color * left, cone: -2.0, dir: Vec3::Y, ring: ring.max(1.0) });
+            } else {
+                lights.push(Light { pos: g.pos, range: g.range, color: g.color * left * left, cone: -2.0, dir: Vec3::Y, ring: 0.0 });
+            }
+        }
+        // What shines most here comes first; some places stay free for the city
+        let weight = |l: &Light| l.color.max_element() * l.range / (40.0 + l.pos.distance(p.pos));
+        lights.retain(|l| l.pos.distance(eye) < l.range + 1500.0);
+        lights.sort_by(|a, b| weight(b).total_cmp(&weight(a)));
+        lights.truncate(8);
+        self.spot_lights(&mut models, &mut lights, &mut glows);
         for d in &self.shards {
             models.push((Model::Shard, Instance::new(d.pos, d.turn, Vec3::splat(d.size), d.color, 0.0)));
         }
@@ -1067,8 +1263,9 @@ impl Game {
                 }
                 Puff { pos: p.pos, size: lerp(p.size.0, p.size.1, if p.kind == 2.0 { t.sqrt() } else { t }), color, kind: [p.kind, p.turn, (p.turn * 0.159).fract(), 0.0] }
             })
+            .chain(glows)
             .collect();
-        Frame { camera: self.camera, time: self.time, models, puffs, boost: p.boost, hurt: self.hurt, white: self.white }
+        Frame { camera: self.camera, time: self.time, models, puffs, lights, boost: p.boost, hurt: self.hurt, white: self.white }
     }
 }
 
@@ -1214,6 +1411,59 @@ mod tests {
     }
 
     #[test]
+    fn missiles_and_cities_shine() {
+        let mut g = game(3, 1);
+        let (from, to) = g.map.cities()[0];
+        g.jump((from + to) / 2.0);
+        let f = g.frame();
+        assert!(f.lights.iter().any(|l| l.cone > 0.0) && f.lights.len() <= LIGHTS, "{}", f.lights.len());
+        assert!(f.models.iter().any(|m| m.0 == Model::Beam));
+        g.missiles.push(Missile { pos: g.player.pos, vel: Vec3::NEG_Z * 100.0, target: None, life: 4.0, smoke: 0.0 });
+        let first = g.frame().lights[0];
+        assert!(first.cone < -1.0 && first.pos.z > g.player.pos.z, "the missile comes first and shines at its tail");
+    }
+
+    #[test]
+    fn explosions_and_the_pulse_light_the_surroundings() {
+        let mut g = game(0, 1);
+        let at = g.player.pos - Vec3::Z * 80.0;
+        g.explode(at, 1.0);
+        let f = g.frame();
+        assert!(f.lights[0].pos == at && f.lights[0].cone < -1.0);
+        (0..20).for_each(|i| g.explode(at + Vec3::X * i as f32, 1.0));
+        assert_eq!(g.glares.len(), 1, "one light for all");
+        g.pulse();
+        let ring = |g: &Game| g.frame().lights.iter().map(|l| l.ring).fold(0.0, f32::max);
+        g.update(0.1, Input::default());
+        let first = ring(&g);
+        g.update(0.2, Input::default());
+        assert!(first > 1.0 && ring(&g) > first + 20.0);
+        (0..60).for_each(|_| g.update(1.0 / 60.0, Input::default()));
+        assert!(g.glares.is_empty());
+    }
+
+    #[test]
+    fn the_search_light_can_be_shaken_off() {
+        let caught = |turn: f32| {
+            let mut g = game(0, 1);
+            g.peaceful = true;
+            g.player.pos.y = 200.0;
+            put(&mut g, Foe::Battleship, vec3(0.0, 40.0, -900.0));
+            let mut n = 0;
+            while !g.spotted() {
+                g.update(1.0 / 60.0, Input::default());
+                n += 1;
+                assert!(n < 240, "never found");
+            }
+            assert!(g.sounds.iter().any(|s| matches!(s, Sfx::Alarm)));
+            (0..80).for_each(|_| g.update(1.0 / 60.0, Input { turn, ..Default::default() }));
+            g.spotted()
+        };
+        assert!(caught(0.0), "holds whoever does nothing");
+        assert!(!caught(1.0) && !caught(-1.0), "a sharp turn escapes it");
+    }
+
+    #[test]
     fn a_battleship_takes_many_hits_and_is_solid() {
         let mut g = game(0, 1);
         g.jump(300.0);
@@ -1329,7 +1579,7 @@ mod tests {
 
     fn put(g: &mut Game, kind: Foe, d: Vec3) {
         let pos = g.player.pos + d;
-        g.enemies.push((999, Enemy { kind, pos, vel: Vec3::ZERO, hp: 2.0, flash: 0.0, home: pos, side: 1.0, age: 0.0, reload: 99.0, phase: 0.0 }));
+        g.enemies.push((999, Enemy { kind, pos, vel: Vec3::ZERO, hp: 2.0, flash: 0.0, home: pos, side: 1.0, age: 0.0, reload: 99.0, phase: 0.0, hunt: Hunt::default() }));
     }
 
     #[test]

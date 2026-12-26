@@ -41,7 +41,9 @@ make dist-windows  # one canyonwing.exe in dist/, needs nothing else
   survive: the pulse (E), shooting the missile, a sharp turn, or destroying the launcher
   first with a missile of your own. On the easy level the pulse goes off by itself.
 - Battleships, 375 m long, slowly cross the route over the sea and wide valleys. There is
-  always room to fly below them. They take many hits and are worth 1500 points.
+  always room to fly below them. They take many hits and are worth 1500 points. Their search
+  light looks for you: when it turns red, all guns fire at you much faster. A sharp turn or a
+  mountain in between shakes it off.
 
 ## Levels
 

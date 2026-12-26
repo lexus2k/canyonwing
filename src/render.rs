@@ -34,6 +34,24 @@ struct Globals {
     water: [Vec4; 2],
     planet: Vec4,
     shadow: Vec4,
+    lamps: [Light; LIGHTS],
+}
+
+/// The most lights that shine on the scene at once.
+pub const LIGHTS: usize = 12;
+
+/// A lamp or a flame that lights what is around it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct Light {
+    pub pos: Vec3,
+    pub range: f32,
+    pub color: Vec3,
+    /// Cosine of half the opening; below -1 it shines all around.
+    pub cone: f32,
+    pub dir: Vec3,
+    /// Above 0 only a ring this far away is lit.
+    pub ring: f32,
 }
 
 #[repr(C)]
@@ -92,6 +110,8 @@ pub struct Frame {
     pub time: f32,
     pub models: Vec<(Model, Instance)>,
     pub puffs: Vec<Puff>,
+    /// The most important first.
+    pub lights: Vec<Light>,
     pub boost: f32,
     pub hurt: f32,
     pub white: f32,
@@ -161,6 +181,7 @@ struct Pipelines {
     sky: wgpu::RenderPipeline,
     water: wgpu::RenderPipeline,
     puff: wgpu::RenderPipeline,
+    beam: wgpu::RenderPipeline,
 }
 
 pub struct Renderer {
@@ -590,12 +611,16 @@ impl Renderer {
             Mat4::orthographic_rh(c.x - radius, c.x + radius, c.y - radius, c.y + radius, -c.z - reach, -c.z + radius + 300.0) * view
         };
         let radii = [110.0, 900.0];
+        let most = [4, 7, LIGHTS][self.quality as usize];
+        let count = f.lights.len().min(most);
+        let mut lamps = [Light::zeroed(); LIGHTS];
+        lamps[..count].copy_from_slice(&f.lights[..count]);
         let g = Globals {
             view_proj,
             inverse: view_proj.inverse(),
             light: radii.map(light),
             eye: cam.eye.extend(f.time),
-            right: right.extend(0.0),
+            right: right.extend(count as f32),
             up: right.cross(ahead).extend(0.0),
             sun: l.sun.extend(l.sun_power),
             sun_color: hex(l.sun_color).extend(l.ambient),
@@ -608,6 +633,7 @@ impl Renderer {
             water: l.water.map(|c| hex(c).extend(0.0)),
             planet: hex(l.planet).extend(0.0),
             shadow: Vec4::new(1.0 / self.shadow_size as f32, radii[0] * 2.0 / self.shadow_size as f32, radii[1] * 2.0 / self.shadow_size as f32, VIEW),
+            lamps,
         };
         self.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&g));
         for (i, (b, _)) in self.lights.iter().enumerate() {
@@ -644,7 +670,7 @@ impl Renderer {
             }
             pass.set_pipeline(&self.shadow_model);
             self.objects(&mut pass, land, &list, f.camera.eye, i == 1);
-            self.moving(&mut pass, groups, |m| !matches!(m, Model::Flame | Model::Bolt | Model::Cloud | Model::Gate));
+            self.moving(&mut pass, groups, |m| !matches!(m, Model::Flame | Model::Bolt | Model::Cloud | Model::Gate | Model::Beam));
         }
     }
 
@@ -697,7 +723,7 @@ impl Renderer {
         let list: Vec<usize> = (0..land.chunks).filter(|&k| (START + k as f32 * CHUNK_LEN) < here + VIEW && visible(&seen, k)).collect();
         pass.set_bind_group(0, &self.globals_bind, &[]);
         pass.set_pipeline(&self.pipes.model);
-        self.moving(&mut pass, groups, |_| true);
+        self.moving(&mut pass, groups, |m| m != Model::Beam);
         self.objects(&mut pass, land, &list, f.camera.eye, false);
         pass.set_pipeline(&self.pipes.ground);
         pass.set_index_buffer(land.index.slice(..), wgpu::IndexFormat::Uint32);
@@ -713,6 +739,8 @@ impl Renderer {
         for &k in list.iter().rev().filter(|&&k| !land.water_parts[k].is_empty()) {
             pass.draw_indexed(land.water_parts[k].clone(), 0, 0..1);
         }
+        pass.set_pipeline(&self.pipes.beam);
+        self.moving(&mut pass, groups, |m| m == Model::Beam);
         if puffs > 0 {
             pass.set_pipeline(&self.pipes.puff);
             pass.set_vertex_buffer(0, self.puffs.slice(..));
@@ -897,6 +925,7 @@ fn pipelines(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, msaa: u32) -
         model: make("vs_model", "fs_model", &[layout_of::<Vertex>(&MODEL, false), layout_of::<Instance>(&PLACED, true)], true, None),
         sky: make("vs_sky", "fs_sky", &[], false, None),
         water: make("vs_ground", "fs_water", &ground, false, Some(wgpu::BlendState::ALPHA_BLENDING)),
+        beam: make("vs_model", "fs_beam", &[layout_of::<Vertex>(&MODEL, false), layout_of::<Instance>(&PLACED, true)], false, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING)),
         puff: make("vs_puff", "fs_puff", &[layout_of::<Puff>(&PUFF, true)], false, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING)),
     }
 }

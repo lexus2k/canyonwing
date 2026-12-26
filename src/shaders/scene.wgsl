@@ -87,6 +87,7 @@ fn fs_water(i: Ground) -> @location(0) vec4f {
     let edge = depth + (a - 0.5) * 1.6 + sin(t * 1.3 + depth * 2.6) * 0.35;
     let foam = 1.0 - smoothstep(0.7, 1.1, edge);
     c = mix(c, vec3f(0.95) * light, foam * 0.85);
+    c += lamp_light(p, n) * 0.2 * (1.0 + 2.5 * smoothstep(0.075, 0.03, abs(a - b)));
     let alpha = max(mix(0.62, 0.97, smoothstep(0.0, 9.0, depth)), foam);
     return vec4f(fog(c, p), alpha);
 }
@@ -142,9 +143,31 @@ fn fs_model(i: Thing) -> @location(0) vec4f {
         gloss = mix(gloss * 0.3, 1.0, pane);
         glow += mix(vec3f(1.0, 0.72, 0.36), vec3f(0.35, 0.8, 1.0), step(0.6, hash(cell.yx + 5.0))) * pane * on * mix(0.35, 1.7, g.sky_top.a);
     }
+    // Floodlights at the foot of the city buildings; battleships have windows too, but fly far above
+    if i.mat.z > 0.5 && i.p.y - i.local.y < 80.0 {
+        let o = floor((i.p.xz - i.local.xz) / 9.0);
+        let k = hash(o);
+        var tone = vec3f(1.0, 0.62, 0.28);
+        tone = select(tone, vec3f(0.25, 0.75, 1.0), k > 0.4);
+        tone = select(tone, vec3f(1.0, 0.30, 0.75), k > 0.75);
+        let side = normalize(vec3f(n.z, 0.001, -n.x));
+        let fan = 0.55 + 0.45 * cos(dot(i.local, side) * 0.75);
+        glow += tone * (base * 0.8 + 0.06) * exp(-max(i.local.y - 1.5, 0.0) / (11.0 + 8.0 * fan)) * (0.4 + 0.6 * fan) * mix(0.35, 2.3, g.sky_top.a);
+    }
     let shade = mix(0.55, 1.0, clamp(i.local.y / 6.0 + 0.4 + i.mat.y, 0.0, 1.0));
     let c = lit(base * (1.0 - i.mat.x * 0.6), n, i.p, shade, gloss) + glow;
     return vec4f(fog(mix(c, vec3f(3.0, 2.6, 2.2), i.flash), i.p), 1.0);
+}
+
+// A beam of light in the air. `flash` is its length, `color` its light
+@fragment
+fn fs_beam(i: Thing) -> @location(0) vec4f {
+    let v = normalize(g.eye.xyz - i.p);
+    let along = clamp(length(i.local) / i.flash, 0.0, 1.0);
+    let soft = pow(abs(dot(normalize(i.n), v)), 1.6);
+    let far = distance(i.p, g.eye.xyz);
+    let haze = exp(-pow(far / (g.shadow.w * 0.5), 2.0)) * smoothstep(3.0, 40.0, far);
+    return vec4f(i.color * soft * pow(1.0 - along, 1.3) * haze, 0.0);
 }
 
 // ---------------------------------------------------------------- sky

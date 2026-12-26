@@ -1,10 +1,15 @@
+struct Lamp {
+    at: vec4f,     // position, range
+    color: vec4f,  // colour, cosine of half the opening
+    dir: vec4f,    // direction, radius of a ring of light or 0
+}
 struct Globals {
     view_proj: mat4x4f,
     inverse: mat4x4f,
     light0: mat4x4f,
     light1: mat4x4f,
     eye: vec4f,        // position, time
-    right: vec4f,
+    right: vec4f,      // direction, number of lamps
     up: vec4f,
     sun: vec4f,        // direction, power
     sun_color: vec4f,  // colour, ambient light
@@ -20,6 +25,7 @@ struct Globals {
     water1: vec4f,
     planet: vec4f,
     shadow: vec4f,     // size of a shadow texel in the picture, metres per texel near and far, view distance
+    lamps: array<Lamp, 12>,
 }
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var shadow_map: texture_depth_2d;
@@ -82,6 +88,40 @@ fn shadow_at(p: vec3f, n: vec3f) -> f32 {
     return s / 9.0;
 }
 
+// Light from missiles and spot lights
+fn lamp_light(p: vec3f, n: vec3f) -> vec3f {
+    var sum = vec3f(0.0);
+    let count = i32(g.right.w);
+    for (var i = 0; i < count; i++) {
+        let d = g.lamps[i].at.xyz - p;
+        let far2 = dot(d, d);
+        let range = g.lamps[i].at.w;
+        if far2 >= range * range {
+            continue;
+        }
+        let cone = g.lamps[i].color.w;
+        let along = -dot(d, g.lamps[i].dir.xyz);
+        if cone > -1.0 && (along <= 0.0 || along * along < cone * cone * far2) {
+            continue;
+        }
+        let far = sqrt(far2);
+        let l = d / max(far, 0.01);
+        let fall = 1.0 - far / range;
+        var k = fall * fall;
+        if cone > -1.0 {
+            // A clear edge, like a spot on a stage
+            k = fall * smoothstep(cone, cone + (1.0 - cone) * 0.35, along / max(far, 0.01));
+        }
+        let ring = g.lamps[i].dir.w;
+        if ring > 0.0 {
+            // A wave that runs over the ground
+            k = smoothstep(24.0, 0.0, abs(far - ring));
+        }
+        sum += g.lamps[i].color.rgb * k * smoothstep(-0.25, 0.55, dot(n, l));
+    }
+    return sum;
+}
+
 // Soft steps instead of a smooth falloff give the cartoon look
 fn lit(base: vec3f, n: vec3f, p: vec3f, shade: f32, gloss: f32) -> vec3f {
     let l = dot(n, g.sun.xyz);
@@ -95,5 +135,5 @@ fn lit(base: vec3f, n: vec3f, p: vec3f, shade: f32, gloss: f32) -> vec3f {
     let sharp = pow(max(dot(n, h), 0.0), 60.0);
     let spec = smoothstep(0.25, 0.6, sharp) * gloss * sh;
     let rim = pow(1.0 - max(dot(n, v), 0.0), 3.0) * (0.05 + 0.40 * gloss);
-    return base * (g.sun_color.rgb * g.sun.w * toon * sh * mix(shade, 1.0, 0.5) + ambient) + g.sun_color.rgb * spec * 1.3 + sky * rim * shade * 0.6;
+    return base * (g.sun_color.rgb * g.sun.w * toon * sh * mix(shade, 1.0, 0.5) + ambient + lamp_light(p, n)) + g.sun_color.rgb * spec * 1.3 + sky * rim * shade * 0.6;
 }

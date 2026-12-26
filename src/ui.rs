@@ -515,6 +515,8 @@ impl Ui {
             if pl.pulse >= 1.0 && !g.level.auto_pulse { "MISSILE - PRESS E" } else { "MISSILE" }
         } else if g.pull_up() {
             "DANGER"
+        } else if g.spotted() {
+            "SPOTTED - TURN AWAY"
         } else if pl.pos.y > CEILING * 0.92 && g.phase == Phase::Flying {
             "MAXIMUM HEIGHT"
         } else {
