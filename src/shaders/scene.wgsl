@@ -323,6 +323,17 @@ fn vs_sky(@builtin(vertex_index) k: u32) -> Full {
     return Full(vec4f(q, 1.0, 1.0), q);
 }
 
+// A bolt behind the mountains and the light around it; only the sky shines, so all in front is dark
+fn lightning(side: f32, high: f32) -> vec3f {
+    let k = g.storm.z;
+    let glow = exp(-side * side * 5.0) * exp(-max(high, 0.0) * 4.5) * g.storm.y;
+    let path = (noise(vec2f(high * 11.0, k)) - 0.5) * 0.17 + (noise(vec2f(high * 46.0, k + 9.0)) - 0.5) * 0.035;
+    let limb = path + max(0.24 - high, 0.0) * (0.55 + 0.5 * noise(vec2f(high * 30.0, k + 21.0))) * select(-1.0, 1.0, fract(k) > 0.5);
+    let bolt = smoothstep(0.0040, 0.0010, abs(side - path)) * smoothstep(0.50, 0.40, high)
+        + smoothstep(0.0026, 0.0006, abs(side - limb)) * step(high, 0.24) * 0.7;
+    return vec3f(0.42, 0.46, 1.0) * glow * 0.75 + vec3f(1.6, 1.7, 2.4) * bolt * g.storm.y;
+}
+
 @fragment
 fn fs_sky(i: Full) -> @location(0) vec4f {
     let w = g.inverse * vec4f(i.at, 1.0, 1.0);
@@ -369,6 +380,9 @@ fn fs_sky(i: Full) -> @location(0) vec4f {
         let top = smoothstep(0.60, 0.70, fbm(q - g.sun.xz * 0.10) + 0.02);
         let white = mix(mix(vec3f(1.0), g.sun_color.rgb, 0.45) * 1.1, mix(g.sky_low.rgb, vec3f(0.8, 0.86, 0.95), 0.35), top * 0.6) * mix(1.0, 0.30, night);
         c = mix(c, white, body * smoothstep(0.015, 0.16, d.y) * mix(0.85, 0.35, night));
+    }
+    if g.storm.y > 0.0 {
+        c += lightning(atan2(d.x, -d.z) - g.storm.x, d.y);
     }
     return vec4f(c, 1.0);
 }

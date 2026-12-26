@@ -45,6 +45,9 @@ make dist-windows  # one canyonwing.exe in dist/, needs nothing else
   always room to fly below them. They take many hits and are worth 1500 points. Their search
   light looks for you: when it turns red, all guns fire at you much faster. A sharp turn or a
   mountain in between shakes it off.
+- A battleship has four parts to shoot off, 300 points each: without its search light it shoots
+  blindly, without bow gun and belly guns it does not shoot, without engines it burns out and
+  sinks. Missiles go for the marked part.
 
 ## Levels
 

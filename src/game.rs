@@ -13,8 +13,6 @@ use std::sync::Arc;
 const BULLET_SPEED: f32 = 620.0;
 /// Seconds an explosion lights its surroundings.
 const BLAST: f32 = 0.6;
-/// Place of the search light below a battleship.
-const HUNTER: Vec3 = vec3(0.0, -32.0 * SHIP_SIZE, 12.0 * SHIP_SIZE);
 const RELOAD: f32 = 0.085;
 /// Seconds until the pulse is ready again, and how far it reaches.
 const PULSE_TIME: f32 = 9.0;
@@ -83,13 +81,39 @@ pub struct Enemy {
     pub hp: f32,
     pub flash: f32,
     home: Vec3,
-    /// Battleships: to which side they fly.
+    /// Battleships: to which side they fly, and which share of their speed is left.
     side: f32,
+    drift: f32,
     age: f32,
     reload: f32,
     phase: f32,
     hunt: Hunt,
+    /// Battleships: what the parts can still take, in the order of `PARTS`.
+    pub parts: [f32; 4],
 }
+
+/// A part of a battleship that can be shot off.
+pub struct Part {
+    pub name: &'static str,
+    /// Along the hull from bow to stern, up, and towards the player, in the measure of the model.
+    at: Vec3,
+    /// What it takes, as a share of the whole ship.
+    share: f32,
+}
+
+const LIGHT: usize = 0;
+const GUNS: [usize; 2] = [1, 2];
+const ENGINES: usize = 3;
+pub const PARTS: [Part; 4] = [
+    Part { name: "SEARCH LIGHT", at: vec3(0.0, -32.0, 12.0), share: 0.14 },
+    Part { name: "BOW GUN", at: vec3(-136.0, -5.0, 10.0), share: 0.18 },
+    Part { name: "BELLY GUNS", at: vec3(32.0, -23.0, 18.0), share: 0.18 },
+    Part { name: "ENGINES", at: vec3(122.0, 0.0, 22.0), share: 0.22 },
+];
+/// Hits this close to a part count for it.
+const PART_SIZE: f32 = 24.0 * SHIP_SIZE;
+/// A ship without engines sinks, but the way below it stays free.
+const SINK_TO: f32 = 95.0 + SHIP.y;
 
 /// The search light of a battleship that looks for the fighter.
 #[derive(Default)]
@@ -171,7 +195,8 @@ struct Shot {
 struct Missile {
     pos: Vec3,
     vel: Vec3,
-    target: Option<u64>,
+    /// Enemy, and which part of it.
+    target: Option<(u64, usize)>,
     life: f32,
     smoke: f32,
 }
@@ -230,6 +255,8 @@ pub struct Game {
     pub message: (String, f32),
     /// The enemy the next missile will follow.
     pub lock: Option<u64>,
+    /// And which part of a battleship.
+    pub lock_part: usize,
     /// Sounds since the last picture.
     pub sounds: Vec<Sfx>,
     pub autopilot: bool,
@@ -293,6 +320,7 @@ impl Game {
             enemies: vec![],
             message: (level.name.to_uppercase(), 3.0),
             lock: None,
+            lock_part: 0,
             sounds: vec![],
             autopilot: false,
             peaceful: false,
@@ -409,6 +437,7 @@ impl Game {
         self.move_missiles(dt);
         self.move_seekers(dt);
         self.steam(dt);
+        self.burn(dt);
         self.move_effects(dt);
         self.place_camera(dt);
     }
@@ -485,7 +514,9 @@ impl Game {
             self.pulse();
         }
 
-        self.lock = self.find_target();
+        let target = self.find_target();
+        self.lock = target.map(|t| t.0);
+        self.lock_part = target.map_or(0, |t| t.1);
         if input.gun && self.player.reload <= 0.0 {
             self.player.reload = RELOAD;
             self.player.gun_side *= -1.0;
@@ -502,7 +533,7 @@ impl Game {
                 self.player.missiles -= 1;
                 self.player.gun_side *= -1.0;
                 let at = pos + turn * vec3(3.0 * self.player.gun_side, -1.0, 0.0);
-                self.missiles.push(Missile { pos: at, vel: vel + turn * vec3(self.player.gun_side * 12.0, -10.0, -60.0), target: self.lock, life: 4.0, smoke: 0.0 });
+                self.missiles.push(Missile { pos: at, vel: vel + turn * vec3(self.player.gun_side * 12.0, -10.0, -60.0), target: self.lock.map(|id| (id, self.lock_part)), life: 4.0, smoke: 0.0 });
                 self.sounds.push(Sfx::Launch);
             } else {
                 self.say("NO MISSILES");
@@ -687,7 +718,7 @@ impl Game {
         let missiles = self.seekers.iter().map(|s| (s.pos, s.vel));
         self.enemies
             .iter()
-            .map(|(_, e)| (e.pos, e.vel))
+            .flat_map(|(_, e)| e.targets().map(|(_, at)| (at, e.vel)))
             .chain(missiles)
             .filter_map(|(pos, vel)| {
                 let t = pos.distance(from) / (speed - self.player.vel.z);
@@ -702,16 +733,17 @@ impl Game {
             .map_or(nose, |x| x.1)
     }
 
-    fn find_target(&self) -> Option<u64> {
+    fn find_target(&self) -> Option<(u64, usize)> {
         let p = self.player.pos;
         let nose = self.attitude() * Vec3::NEG_Z;
         self.enemies
             .iter()
-            .filter_map(|(id, e)| {
-                let d = e.pos - p;
+            .flat_map(|(id, e)| e.targets().map(move |(part, at)| (id, e, part, at)))
+            .filter_map(|(id, e, part, at)| {
+                let d = at - p;
                 let far = d.length();
                 let c = d.dot(nose) / far;
-                (e.kind != Foe::Mine && far < LOCK_RANGE && far > 25.0 && c > 0.9).then_some((c - far * 0.00006, *id))
+                (e.kind != Foe::Mine && far < LOCK_RANGE && far > 25.0 && c > 0.9).then_some((c - far * 0.00006, (*id, part)))
             })
             .max_by(|a, b| a.0.total_cmp(&b.0))
             .map(|x| x.1)
@@ -725,7 +757,7 @@ impl Game {
         let phase = self.rng.range(0.0, 6.28);
         // Fighters come from above
         let pos = if kind == Foe::Fighter { at + vec3(0.0, 160.0, 0.0) } else { at };
-        self.enemies.push((self.next_id, Enemy { kind, pos, vel: Vec3::ZERO, hp, flash: 0.0, home: at, side: 1.0, age: 0.0, reload: self.rng.range(0.6, 1.0) * self.level.enemy_reload, phase, hunt: Hunt::default() }));
+        self.enemies.push((self.next_id, Enemy { kind, pos, vel: Vec3::ZERO, hp, flash: 0.0, home: at, side: 1.0, drift: 1.0, age: 0.0, reload: self.rng.range(0.6, 1.0) * self.level.enemy_reload, phase, hunt: Hunt::default(), parts: PARTS.map(|p| if kind == Foe::Battleship { p.share * hp } else { 0.0 }) }));
         self.next_id += 1;
     }
 
@@ -755,6 +787,7 @@ impl Game {
         let mut launch = vec![];
         let mut bumps = vec![];
         let mut spotted = false;
+        let mut burnt = vec![];
         for (id, e) in &mut self.enemies {
             e.age += dt;
             e.flash = (e.flash - dt * 7.0).max(0.0);
@@ -781,9 +814,22 @@ impl Game {
                 }
                 Foe::Turret | Foe::Launcher => {}
                 Foe::Battleship => {
-                    e.home.x += e.side * SHIP_SPEED * dt;
+                    if e.parts[ENGINES] <= 0.0 {
+                        // Drifts on, sinks and burns out
+                        e.drift += (0.25 - e.drift) * (1.0 - (-0.8 * dt).exp());
+                        e.home.y = (e.home.y - 6.0 * dt).max(SINK_TO.min(e.home.y));
+                        e.hp -= self.level.ship_hp * 0.06 * dt;
+                        if e.hp <= 0.0 {
+                            burnt.push(*id);
+                        }
+                    }
+                    e.home.x += e.side * SHIP_SPEED * e.drift * dt;
                     e.pos = e.home + Vec3::Y * (e.age * 0.4 + e.phase).sin() * 2.5;
-                    spotted |= e.hunt.search(e.pos + HUNTER, p, flying, e.age + e.phase, &self.map, dt);
+                    if e.parts[LIGHT] > 0.0 {
+                        spotted |= e.hunt.search(e.place(LIGHT), p, flying, e.age + e.phase, &self.map, dt);
+                    } else {
+                        e.hunt.caught = false;
+                    }
                 }
                 Foe::Mine => e.pos.y = e.home.y + (e.age * 1.3 + e.phase).sin() * 5.0,
             }
@@ -808,21 +854,26 @@ impl Game {
                 continue;
             }
             let ship = e.kind == Foe::Battleship;
+            let guns: Vec<usize> = GUNS.into_iter().filter(|&g| e.parts[g] > 0.0).collect();
+            if ship && guns.is_empty() {
+                continue;
+            }
             if e.kind != Foe::Mine && e.reload <= 0.0 && d.z > 70.0 && far < if ship { 800.0 } else { 620.0 } {
                 e.reload = self.level.enemy_reload * self.rng.range(0.8, 1.3) * match (ship, e.hunt.caught) {
                     (false, _) => 1.0,
                     (_, true) => 0.3,
                     (_, false) => 0.8,
-                };
+                } * if ship && guns.len() == 1 { 1.9 } else { 1.0 };
+                let blind = ship && e.parts[LIGHT] <= 0.0;
                 let t = far / (190.0 - v.z * 0.6);
-                let miss = self.rng.dir() * far * 0.022;
-                // Ships shoot from guns all along the hull
-                let gun = if ship { e.pos + vec3(self.rng.range(-100.0, 100.0), -20.0, 20.0) * SHIP_SIZE } else { e.pos };
+                let miss = self.rng.dir() * far * if blind { 0.09 } else { 0.022 };
+                let gun = if ship { e.place(guns[self.rng.below(guns.len())]) + vec3(self.rng.range(-8.0, 8.0), -3.0, 6.0) } else { e.pos };
                 // They only know where the search light points
-                let goal = if ship && !e.hunt.caught { e.hunt.at } else { p };
+                let goal = if ship && !e.hunt.caught && !blind { e.hunt.at } else { p };
                 fire.push((gun, (goal + v * t + miss - gun) / t));
             }
         }
+        burnt.into_iter().for_each(|id| self.destroy(id, true));
         if spotted {
             self.sounds.push(Sfx::Alarm);
         }
@@ -850,10 +901,25 @@ impl Game {
         });
     }
 
-    fn hit(&mut self, id: u64, power: f32) {
+    fn hit(&mut self, id: u64, power: f32, at: Vec3) {
         let Some((_, e)) = self.enemies.iter_mut().find(|e| e.0 == id) else { return };
         e.hp -= power;
         e.flash = 1.0;
+        let near = (0..PARTS.len()).filter(|&i| e.parts[i] > 0.0).map(|i| (e.place(i), i)).min_by(|a, b| a.0.distance(at).total_cmp(&b.0.distance(at)));
+        if let Some((place, i)) = near.filter(|n| n.0.distance(at) < PART_SIZE) {
+            e.parts[i] -= power;
+            if e.parts[i] <= 0.0 && e.hp > 0.0 {
+                self.score += 300;
+                self.explode(place, 1.8);
+                self.message = (format!("{} DESTROYED  +300", PARTS[i].name), 1.6);
+                for _ in 0..10 {
+                    let d = self.rng.dir();
+                    let size = self.rng.range(1.5, 5.0);
+                    self.shards.push(Shard { pos: place + d * 5.0, vel: d * 34.0 + Vec3::Y * 8.0, turn: Quat::IDENTITY, spin: d * 6.0, life: 2.6, size, color: hex(0x565c78) });
+                }
+                return;
+            }
+        }
         if e.hp <= 0.0 {
             self.destroy(id, true);
         }
@@ -905,7 +971,7 @@ impl Game {
                 if let Some(id) = struck {
                     self.sparks(s.pos, vec3(0.6, 0.9, 1.0));
                     self.sounds.push(Sfx::Strike);
-                    self.hit(id, 1.0);
+                    self.hit(id, 1.0, s.pos);
                     return false;
                 }
             } else if self.phase == Phase::Flying && to_segment(self.player.pos, from, s.pos) < 3.6 {
@@ -929,7 +995,10 @@ impl Game {
         let mut missiles = std::mem::take(&mut self.missiles);
         missiles.retain_mut(|m| {
             m.life -= dt;
-            let target = m.target.and_then(|id| self.enemies.iter().find(|e| e.0 == id)).map(|(_, e)| e.pos + e.vel * (e.pos.distance(m.pos) / 420.0));
+            let target = m.target.and_then(|(id, part)| self.enemies.iter().find(|e| e.0 == id).map(|e| (&e.1, part))).map(|(e, part)| {
+                let at = e.goal(part, m.pos);
+                at + e.vel * (at.distance(m.pos) / 420.0)
+            });
             let speed = m.vel.length() + 330.0 * dt;
             let speed = speed.min(self.level.speed + 330.0);
             let want = target.map_or(vec3(0.0, 0.0, -1.0), |t| (t - m.pos).normalize());
@@ -948,7 +1017,7 @@ impl Game {
             if near || ground || m.life <= 0.0 {
                 self.explode(m.pos, 1.3);
                 let hit: Vec<u64> = self.enemies.iter().filter(|(_, e)| e.gap(m.pos) < 24.0).map(|e| e.0).collect();
-                hit.into_iter().for_each(|id| self.hit(id, 6.0));
+                hit.into_iter().for_each(|id| self.hit(id, 6.0, m.pos));
                 return false;
             }
             true
@@ -977,6 +1046,21 @@ impl Game {
         let turn = self.rng.range(0.0, 6.28);
         let color = Vec3::splat(shade).extend(0.8);
         self.particles.push(Particle { pos, vel, life, span: life, size: (size, size * 2.6), color, kind: 1.0, turn, drag: 1.0, fall: 0.0 });
+    }
+
+    /// Fire and smoke where parts of battleships were.
+    fn burn(&mut self, dt: f32) {
+        let mut at = vec![];
+        for (_, e) in self.enemies.iter().filter(|(_, e)| e.kind == Foe::Battleship) {
+            at.extend((0..PARTS.len()).filter(|&i| e.parts[i] <= 0.0).map(|i| (e.place(i), if i == ENGINES { 1.7 } else { 1.0 })));
+        }
+        for (pos, size) in at {
+            if self.rng.chance(dt * 9.0) {
+                let d = self.rng.dir() * 5.0 * size;
+                self.puff_smoke(pos + d, vec3(0.0, 9.0, 0.0), 5.0 * size, 2.0, 0.16);
+                self.particles.push(Particle { pos: pos + d * 0.6, vel: Vec3::Y * 7.0, life: 0.5, span: 0.5, size: (9.0 * size, 3.0), color: Vec4::new(1.5, 0.6, 0.15, 0.9), kind: 0.0, turn: 0.0, drag: 0.0, fall: 0.0 });
+            }
+        }
     }
 
     /// Where lava meets the river.
@@ -1134,8 +1218,8 @@ impl Game {
             beam(l.pos, dir, long * 1.15, 0.27, l.color * 1.6);
             spots.push(Light { pos: l.pos, range: long * 2.2, color: l.color * (1.6 + 3.4 * night), cone: 0.965, dir, ring: 0.0 });
         }
-        for (_, e) in self.enemies.iter().filter(|(_, e)| e.kind == Foe::Battleship) {
-            let pos = e.pos + HUNTER;
+        for (_, e) in self.enemies.iter().filter(|(_, e)| e.kind == Foe::Battleship && e.parts[LIGHT] > 0.0) {
+            let pos = e.place(LIGHT);
             let dir = (e.hunt.at - pos).normalize();
             let color = vec3(0.75, 0.9, 1.0).lerp(vec3(1.0, 0.12, 0.08), e.hunt.heat);
             // On to the ground behind the fighter
@@ -1315,6 +1399,27 @@ fn radius(k: Foe) -> f32 {
 }
 
 impl Enemy {
+    /// Where a part of a battleship is.
+    pub fn place(&self, part: usize) -> Vec3 {
+        let at = PARTS[part].at;
+        self.pos + vec3(-at.x * self.side, at.y, at.z) * SHIP_SIZE
+    }
+
+    /// What to aim at: the parts that are left, or the middle. With the number of the part.
+    pub fn targets(&self) -> impl Iterator<Item = (usize, Vec3)> + '_ {
+        let parts = (0..PARTS.len()).filter(|&i| self.parts[i] > 0.0).map(|i| (i, self.place(i)));
+        let middle = self.parts.iter().all(|&p| p <= 0.0).then_some((0, self.pos));
+        parts.chain(middle)
+    }
+
+    /// The part a missile was sent to, or the nearest one that is left.
+    fn goal(&self, part: usize, from: Vec3) -> Vec3 {
+        if self.parts[part] > 0.0 {
+            return self.place(part);
+        }
+        self.targets().map(|t| t.1).min_by(|a, b| a.distance(from).total_cmp(&b.distance(from))).unwrap_or(self.pos)
+    }
+
     /// Distance from a point to the body. Launchers stand on the ground, ships are boxes.
     fn gap(&self, p: Vec3) -> f32 {
         match self.kind {
@@ -1322,13 +1427,15 @@ impl Enemy {
                 let d = p - self.pos;
                 // Along the hull from bow to stern: middle and half size of each part
                 let q = vec3(-d.x * self.side, d.y, d.z.abs()) / SHIP_SIZE;
-                const PARTS: [(f32, Vec3); 4] = [
+                const BOXES: [(f32, Vec3); 4] = [
                     (-118.0, vec3(34.0, 17.0, 27.0)),
                     (-72.0, vec3(16.0, 11.0, 16.0)),
                     (0.0, vec3(66.0, 25.0, 52.0)),
                     (96.0, vec3(35.0, 21.0, 40.0)),
                 ];
-                PARTS.iter().map(|&(at, half)| ((q - Vec3::X * at).abs() - half).max(Vec3::ZERO).length()).fold(f32::MAX, f32::min) * SHIP_SIZE
+                let hull = BOXES.iter().map(|&(at, half)| ((q - Vec3::X * at).abs() - half).max(Vec3::ZERO).length()).fold(f32::MAX, f32::min) * SHIP_SIZE;
+                // The search light hangs below it
+                if self.parts[LIGHT] > 0.0 { hull.min((p.distance(self.place(LIGHT)) - 8.0).max(0.0)) } else { hull }
             }
             Foe::Launcher => (p.distance(self.pos + Vec3::Y * 7.0) - 8.0).max(0.0),
             k => (p.distance(self.pos) - radius(k)).max(0.0),
@@ -1489,6 +1596,62 @@ mod tests {
         assert!(!caught(1.0) && !caught(-1.0), "a sharp turn escapes it");
     }
 
+    fn ship(level: usize) -> Game {
+        let mut g = game(level, 1);
+        g.jump(300.0);
+        g.player.shield = 1e6;
+        g.map = Arc::new(Map::build(level, 1, &AtomicU32::new(0)));
+        let at = g.player.pos + vec3(0.0, 100.0, -700.0);
+        g.enemies.clear();
+        g.spawn(Foe::Battleship, at);
+        g
+    }
+
+    #[test]
+    fn parts_of_a_battleship_can_be_shot_off() {
+        for i in 0..PARTS.len() {
+            let mut g = ship(1);
+            let (id, at) = (g.enemies[0].0, g.enemies[0].1.place(i));
+            assert!(g.enemies[0].1.gap(at) < 24.0, "{} is at the ship", PARTS[i].name);
+            let n = (PARTS[i].share * g.level.ship_hp).ceil() as usize;
+            (0..n).for_each(|_| g.hit(id, 1.0, at));
+            let e = &g.enemies[0].1;
+            assert!(e.parts[i] <= 0.0 && e.parts.iter().filter(|&&p| p > 0.0).count() == 3, "{}", PARTS[i].name);
+            assert!(e.targets().all(|t| t.0 != i) && g.score == 300);
+        }
+    }
+
+    #[test]
+    fn lost_parts_change_what_a_battleship_does() {
+        let shots = |dead: &[usize]| {
+            let mut g = ship(1);
+            dead.iter().for_each(|&i| g.enemies[0].1.parts[i] = 0.0);
+            let mut n = 0;
+            for _ in 0..200 {
+                g.sounds.clear();
+                g.player.pos.z = g.enemies[0].1.pos.z + 500.0;
+                g.next_foe = usize::MAX;
+                g.next_ship = usize::MAX;
+                g.update(1.0 / 60.0, Input::default());
+                n += g.sounds.iter().filter(|s| matches!(s, Sfx::EnemyGun)).count();
+                assert!(!(dead.contains(&LIGHT) && g.spotted()), "blind");
+            }
+            n
+        };
+        assert_eq!(shots(&GUNS), 0, "no guns, no shots");
+        assert!(shots(&[GUNS[0]]) < shots(&[]), "fewer guns, fewer shots");
+        shots(&[LIGHT]);
+
+        let mut g = ship(1);
+        g.enemies[0].1.parts[ENGINES] = 0.0;
+        g.autopilot = true;
+        let (high, hp) = (g.enemies[0].1.pos.y, g.enemies[0].1.hp);
+        (0..150).for_each(|_| g.update(1.0 / 60.0, Input::default()));
+        let e = &g.enemies[0].1;
+        assert!(e.pos.y < high - 5.0 && e.hp < hp - 5.0, "sinks and burns");
+        assert!(e.pos.y - SHIP.y > 85.0, "but leaves room below");
+    }
+
     #[test]
     fn a_battleship_takes_many_hits_and_is_solid() {
         let mut g = game(0, 1);
@@ -1605,7 +1768,7 @@ mod tests {
 
     fn put(g: &mut Game, kind: Foe, d: Vec3) {
         let pos = g.player.pos + d;
-        g.enemies.push((999, Enemy { kind, pos, vel: Vec3::ZERO, hp: 2.0, flash: 0.0, home: pos, side: 1.0, age: 0.0, reload: 99.0, phase: 0.0, hunt: Hunt::default() }));
+        g.enemies.push((999, Enemy { kind, pos, vel: Vec3::ZERO, hp: 2.0, flash: 0.0, home: pos, side: 1.0, drift: 1.0, age: 0.0, reload: 99.0, phase: 0.0, hunt: Hunt::default(), parts: PARTS.map(|p| if kind == Foe::Battleship { p.share * 55.0 } else { 0.0 }) }));
     }
 
     #[test]

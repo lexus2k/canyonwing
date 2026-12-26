@@ -24,6 +24,7 @@ struct Globals {
     water0: vec4f,
     water1: vec4f,
     planet: vec4f,
+    storm: vec4f,      // lightning: direction, strength, shape
     shadow: vec4f,     // size of a shadow texel in the picture, metres per texel near and far, view distance
     lamps: array<Lamp, 12>,
 }

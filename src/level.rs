@@ -27,6 +27,8 @@ pub struct Look {
     pub exposure: f32,
     /// Every quarter of a city shines in a colour of its own, see `NEON`.
     pub neon: bool,
+    /// Lightning far behind the mountains.
+    pub storm: bool,
 }
 
 pub struct Level {
@@ -95,6 +97,7 @@ pub fn levels() -> &'static [Level; 4] {
                     planet: 0xdceaf6,
                     exposure: 0.55,
                     neon: false,
+                    storm: false,
                 },
                 length: 12000.0,
                 launchers: [1, 0, 1],
@@ -136,6 +139,7 @@ pub fn levels() -> &'static [Level; 4] {
                     planet: 0xffd0c0,
                     exposure: 0.55,
                     neon: false,
+                    storm: false,
                 },
                 length: 14000.0,
                 launchers: [2, 0, 1],
@@ -177,6 +181,7 @@ pub fn levels() -> &'static [Level; 4] {
                     planet: 0xf6e2c8,
                     exposure: 0.55,
                     neon: false,
+                    storm: false,
                 },
                 length: 16000.0,
                 launchers: [2, 1, 2],
@@ -218,6 +223,7 @@ pub fn levels() -> &'static [Level; 4] {
                     planet: 0xb0a0ff,
                     exposure: 0.76,
                     neon: true,
+                    storm: true,
                 },
                 length: 18000.0,
                 launchers: [2, 2, 2],

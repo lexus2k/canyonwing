@@ -2,6 +2,7 @@
 
 use crate::level::{Level, hex, levels};
 use crate::map::{CHUNK, CHUNK_LEN, EDGE, Map, ROW, START, VIEW};
+use crate::util::Rng;
 use crate::mesh::{MODELS, Model, Vertex, build};
 use anyhow::{Context, Result, anyhow};
 use bytemuck::{Pod, Zeroable};
@@ -33,8 +34,21 @@ struct Globals {
     snow: Vec4,
     water: [Vec4; 2],
     planet: Vec4,
+    storm: Vec4,
     shadow: Vec4,
     lamps: [Light; LIGHTS],
+}
+
+/// A flash every few seconds, always the same ones at the same time: direction, strength, shape.
+fn lightning(time: f32) -> Vec4 {
+    let turn = (time / 7.5).floor();
+    let mut rng = Rng::new(turn as u64 * 77 + 5);
+    let (wait, side, shape) = (rng.range(0.5, 5.5), rng.range(-0.42, 0.42), rng.range(0.0, 90.0));
+    let t = time - turn * 7.5 - wait;
+    // It flickers: a short one, then a longer one
+    let pulse = |t: f32, k: f32| if t > 0.0 { (-t * k).exp() } else { 0.0 };
+    let strength = pulse(t, 16.0) * 0.7 + pulse(t - 0.16, 5.0);
+    Vec4::new(side, if strength > 0.01 { strength } else { 0.0 }, shape, 0.0)
 }
 
 /// The most lights that shine on the scene at once.
@@ -640,6 +654,7 @@ impl Renderer {
             snow: hex(l.snow).extend(0.0),
             water: l.water.map(|c| hex(c).extend(0.0)),
             planet: hex(l.planet).extend(0.0),
+            storm: if l.storm { lightning(f.time) } else { Vec4::ZERO },
             shadow: Vec4::new(1.0 / self.shadow_size as f32, radii[0] * 2.0 / self.shadow_size as f32, radii[1] * 2.0 / self.shadow_size as f32, VIEW),
             lamps,
         };

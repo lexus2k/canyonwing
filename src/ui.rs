@@ -1,6 +1,6 @@
 //! Menus and the display in flight, painted with egui.
 
-use crate::game::{Game, Phase, gift_color};
+use crate::game::{Game, PARTS, Phase, gift_color};
 use crate::level::{CEILING, levels};
 use crate::map::{Foe, Map, PICTURE, PICTURE_SIDE, ROW, SHIP, START, Zone};
 use crate::render::Quality;
@@ -406,15 +406,16 @@ impl Ui {
                     }
                 }
             }
-            for (id, e) in &g.enemies {
-                let Some(c) = on_screen(e.pos) else { continue };
-                let far = e.pos.distance(pl.pos);
-                let r = (2600.0 / far).clamp(7.0, 46.0);
-                if g.lock == Some(*id) {
+            for (id, e, part, at) in g.enemies.iter().flat_map(|(id, e)| e.targets().map(move |(part, at)| (id, e, part, at))) {
+                let Some(c) = on_screen(at) else { continue };
+                let far = at.distance(pl.pos);
+                let ship = e.kind == Foe::Battleship;
+                let r = (2600.0 / far).clamp(7.0, if ship { 14.0 } else { 46.0 });
+                if g.lock == Some(*id) && g.lock_part == part {
                     let a = g.time * 2.0;
                     let k: Vec<Pos2> = (0..4).map(|i| c + Vec2::angled(a + i as f32 * std::f32::consts::FRAC_PI_2) * (r + 9.0)).collect();
                     p.add(Shape::closed_line(k, Stroke::new(2.4, RED)));
-                    text(p, c + vec2(r + 14.0, 0.0), Align2::LEFT_CENTER, format!("LOCK {far:.0}"), 13.0, RED);
+                    text(p, c + vec2(r + 14.0, 0.0), Align2::LEFT_CENTER, if ship && e.parts[part] > 0.0 { format!("{} {far:.0}", PARTS[part].name) } else { format!("LOCK {far:.0}") }, 13.0, RED);
                 } else if e.kind != Foe::Mine && far < 1100.0 {
                     p.rect_stroke(Rect::from_center_size(c, Vec2::splat(r * 1.7)), CornerRadius::ZERO, Stroke::new(1.0, fade(ORANGE, 0.55)), StrokeKind::Middle);
                 }
@@ -523,7 +524,9 @@ impl Ui {
             return;
         };
         if (g.time * 5.0).fract() < 0.65 {
-            text(p, pos2(c.x, full.top() + full.height() * 0.29), Align2::CENTER_CENTER, warn, 28.0, RED);
+            // Not in front of the ship that shines at the player
+            let (high, size) = if warn.starts_with("SPOTTED") { (0.085, 20.0) } else { (0.29, 28.0) };
+            text(p, pos2(c.x, full.top() + full.height() * high), Align2::CENTER_CENTER, warn, size, RED);
         }
     }
 }
