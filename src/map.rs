@@ -412,10 +412,16 @@ impl Map {
         for r in 0..self.rows - 2 {
             let s0 = START + r as f32 * ROW;
             let mix = mixes[r];
-            for i in -70i32..70 {
-                let (x, s) = (i as f32 * 14.0 + rng.range(0.0, 14.0), s0 + rng.range(0.0, ROW));
+            let mid = self.way(s0).x;
+            for i in -140i32..140 {
+                let (x, s) = (i as f32 * 7.0 + rng.range(0.0, 7.0), s0 + rng.range(0.0, ROW));
                 let grove = patch.fbm(x / 170.0, s / 170.0, 2);
-                let p = mix[3] * smoothstep(-0.25, 0.45, grove) * if l.desert || l.look.night > 0.5 { 0.5 } else { 0.62 } + 0.004;
+                // Thick woods with clearings along the route; far to the side only a few trees, hardly seen
+                let p = if l.desert {
+                    mix[3] * smoothstep(-0.25, 0.45, grove) * 0.25 + 0.002
+                } else {
+                    mix[3] * smoothstep(-0.14, 0.16, grove) * lerp(0.10, 0.72, smoothstep(400.0, 190.0, (x - mid).abs())) + 0.002
+                };
                 if !rng.chance(p) {
                     continue;
                 }

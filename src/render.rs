@@ -13,7 +13,9 @@ use wgpu::util::DeviceExt;
 const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// Beyond this, trees use their simple shape.
-const FAR_TREES: f32 = 700.0;
+const FAR_TREES: f32 = 320.0;
+/// The same for houses.
+const FAR_HOUSES: f32 = 700.0;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -712,8 +714,9 @@ impl Renderer {
     fn objects(&self, pass: &mut wgpu::RenderPass, land: &Land, chunks: &[usize], eye: Vec3, simple: bool) {
         let Some(placed) = &land.objects else { return };
         for &k in chunks {
-            let far = simple || (START + (k as f32 + 0.5) * CHUNK_LEN + eye.z).abs() > FAR_TREES;
+            let away = (START + (k as f32 + 0.5) * CHUNK_LEN + eye.z).abs();
             for &(near_model, far_model, first, count) in &land.parts[k] {
+                let far = simple || away > if matches!(near_model, Model::Tree | Model::Pine) { FAR_TREES } else { FAR_HOUSES };
                 let (v, n) = &self.models[if far { far_model } else { near_model } as usize];
                 pass.set_vertex_buffer(0, v.slice(..));
                 pass.set_vertex_buffer(1, placed.slice(first as u64 * size_of::<Instance>() as u64..));
