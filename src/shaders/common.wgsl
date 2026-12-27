@@ -19,12 +19,13 @@ struct Globals {
     grass1: vec4f,
     rock0: vec4f,      // colour, 1 for neon quarters
     rock1: vec4f,
-    sand: vec4f,
+    sand: vec4f,       // colour, 1 for lava instead of waterfalls
     snow: vec4f,
     water0: vec4f,
     water1: vec4f,
     planet: vec4f,
     storm: vec4f,      // lightning: direction, strength, shape
+    air: vec4f,        // number of clouds, thin veil, dust, free
     shadow: vec4f,     // size of a shadow texel in the picture, metres per texel near and far, view distance
     lamps: array<Lamp, 12>,
 }
@@ -61,13 +62,26 @@ fn sky_base(d: vec3f) -> vec3f {
     return c;
 }
 
+// Light of a stroke of lightning on the land: strongest on what stands towards it. `n` of length 0
+// is for haze, which has no side
+fn flash(p: vec3f, n: vec3f) -> vec3f {
+    if g.storm.y <= 0.0 {
+        return vec3f(0.0);
+    }
+    let v = normalize(p.xz - g.eye.xz);
+    let to = vec2f(sin(g.storm.x), -cos(g.storm.x));
+    let near = 0.60 + 0.40 * smoothstep(0.55, 1.0, dot(v, to));
+    let side = 0.40 + 0.60 * max(dot(n, normalize(vec3f(to.x, 0.55, to.y))), 0.0);
+    return vec3f(0.62, 0.70, 1.15) * g.storm.y * near * side;
+}
+
 fn fog(color: vec3f, p: vec3f) -> vec3f {
     let v = p - g.eye.xyz;
     let far = length(v);
     let d = v / far;
     let k = far / (g.shadow.w * 0.66);
     let f = max(1.0 - exp(-pow(k, 2.0)), smoothstep(g.shadow.w * 0.80, g.shadow.w * 0.97, far));
-    return mix(color, sky_base(vec3f(d.x, max(d.y, 0.0), d.z)), f);
+    return mix(color, sky_base(vec3f(d.x, max(d.y, 0.0), d.z)) + flash(p, vec3f(0.0)) * 0.40, f);
 }
 
 fn shadow_at(p: vec3f, n: vec3f) -> f32 {
@@ -138,5 +152,5 @@ fn lit(base: vec3f, n: vec3f, p: vec3f, shade: f32, gloss: f32) -> vec3f {
     let sharp = pow(max(dot(n, h), 0.0), 60.0);
     let spec = smoothstep(0.25, 0.6, sharp) * gloss * sh;
     let rim = pow(1.0 - max(dot(n, v), 0.0), 3.0) * (0.05 + 0.40 * gloss);
-    return base * (g.sun_color.rgb * g.sun.w * toon * sh * mix(shade, 1.0, 0.5) + ambient + lamp_light(p, n)) + g.sun_color.rgb * spec * 1.3 + sky * rim * shade * 0.6;
+    return base * (g.sun_color.rgb * g.sun.w * toon * sh * mix(shade, 1.0, 0.5) + ambient + lamp_light(p, n) + flash(p, n) * 3.4 * mix(0.55, 1.0, shade)) + g.sun_color.rgb * spec * 1.3 + sky * rim * shade * 0.6;
 }

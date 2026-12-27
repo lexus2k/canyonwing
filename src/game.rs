@@ -232,6 +232,17 @@ struct Shard {
     color: Vec3,
 }
 
+/// An enemy that was shot down and falls burning.
+struct Wreck {
+    model: Model,
+    pos: Vec3,
+    vel: Vec3,
+    turn: Quat,
+    spin: Vec3,
+    size: f32,
+    smoke: f32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Phase {
     Flying,
@@ -268,10 +279,13 @@ pub struct Game {
     alarm: f32,
     particles: Vec<Particle>,
     shards: Vec<Shard>,
+    wrecks: Vec<Wreck>,
+    /// Metres flown since the last piece of the vapour trails.
+    trail: f32,
+    spray: f32,
     glares: Vec<Glare>,
     /// When each flock was startled.
     startled: Vec<f32>,
-    clouds: Vec<(Vec3, f32, f32)>,
     gifts: Vec<(Gift, Vec3, bool)>,
     next_foe: usize,
     next_ship: usize,
@@ -283,18 +297,13 @@ pub struct Game {
     camera: Camera,
     /// Heading of the camera, a little behind that of the fighter.
     camera_heading: f32,
+    fov: f32,
 }
 
 impl Game {
     pub fn new(map: Arc<Map>) -> Game {
         let level = &levels()[map.level];
-        let mut rng = Rng::new(map.seed ^ 0xabc);
-        let clouds = (0..(map.length / 60.0) as usize)
-            .map(|i| {
-                let side = rng.range(-1500.0, 1500.0);
-                (vec3(side, rng.range(CEILING + 170.0, CEILING + 330.0), -(i as f32 * 90.0)), rng.range(0.8, 2.0), rng.range(0.0, 6.28))
-            })
-            .collect();
+        let rng = Rng::new(map.seed ^ 0xabc);
         let gifts = map.gifts.iter().map(|&(g, p)| (g, p, false)).collect();
         let player = Player {
             pos: vec3(map.way(0.0).x, 75.0, 0.0),
@@ -332,9 +341,11 @@ impl Game {
             alarm: 0.0,
             particles: vec![],
             shards: vec![],
+            wrecks: vec![],
+            trail: 0.0,
+            spray: 0.0,
             glares: vec![],
             startled: vec![f32::MAX; map.flocks.len()],
-            clouds,
             gifts,
             next_foe: 0,
             next_ship: 0,
@@ -345,6 +356,7 @@ impl Game {
             white: 0.0,
             camera: Camera { eye: Vec3::ZERO, look: Vec3::NEG_Z, up: Vec3::Y, fov: 60.0 },
             camera_heading: 0.0,
+            fov: 60.0,
             map,
         };
         g.place_camera(1.0);
@@ -440,6 +452,7 @@ impl Game {
         self.move_missiles(dt);
         self.move_seekers(dt);
         self.steam(dt);
+        self.move_wrecks(dt);
         self.burn(dt);
         let (here, now) = (self.distance(), self.time);
         for (f, t) in self.map.flocks.iter().zip(&mut self.startled) {
@@ -504,13 +517,9 @@ impl Game {
                 let color = Vec4::new(0.3, 0.75, 1.0, 0.22 + 0.3 * boost);
                 self.particles.push(Particle { pos: at, vel: vel * 0.55, life: 0.4, span: 0.4, size: (1.0, 0.3), color, kind: 0.0, turn: 0.0, drag: 0.0, fall: 0.0 });
             }
-            if self.player.turning.abs() > 0.6 || boost > 0.5 {
-                for x in [-7.1, 7.1] {
-                    let at = pos + turn * vec3(x, -0.3, 5.0);
-                    self.particles.push(Particle { pos: at, vel: Vec3::ZERO, life: 0.55, span: 0.55, size: (0.32, 0.1), color: Vec4::new(0.8, 0.9, 1.0, 0.45), kind: 0.0, turn: 0.0, drag: 0.0, fall: 0.0 });
-                }
-            }
         }
+        self.vapour(dt, turn);
+        self.splash_behind(dt);
 
         let s = self.distance();
         if self.map.cities().iter().any(|c| s >= c.0 - 600.0 && s + vel.z * dt < c.0 - 600.0) && !self.peaceful {
@@ -596,6 +605,83 @@ impl Game {
             self.message = ("LEVEL COMPLETE".into(), 5.0);
             self.white = 0.7;
         }
+    }
+
+    /// Thin white lines from the wing tips in hard turns and at full speed.
+    fn vapour(&mut self, dt: f32, turn: Quat) {
+        const STEP: f32 = 0.55;
+        let (pos, vel) = (self.player.pos, self.player.vel);
+        let strength = smoothstep(0.55, 0.95, self.player.turning.abs()).max(0.6 * smoothstep(0.5, 1.0, self.player.boost));
+        self.trail += vel.length() * dt;
+        while self.trail > STEP {
+            self.trail -= STEP;
+            if strength < 0.05 {
+                continue;
+            }
+            for x in [-7.1, 7.1] {
+                let at = pos + turn * vec3(x, -0.3, 5.0) - vel.normalize() * self.trail;
+                let color = Vec4::new(0.85, 0.93, 1.0, 0.26 * strength);
+                // The camera is close behind, so a short trail is enough
+                self.particles.push(Particle { pos: at, vel: Vec3::ZERO, life: 0.4, span: 0.4, size: (0.5, 1.3), color, kind: 0.0, turn: 0.0, drag: 0.0, fall: 0.0 });
+            }
+        }
+    }
+
+    /// Two fans of spray when the fighter flies low over water.
+    fn splash_behind(&mut self, dt: f32) {
+        let (pos, vel) = (self.player.pos, self.player.vel);
+        let strength = smoothstep(24.0, 9.0, pos.y);
+        self.spray += vel.length() * dt * strength;
+        while self.spray > 3.2 {
+            self.spray -= 3.2;
+            let at = vec3(pos.x, 0.4, pos.z - 12.0) - vel.normalize() * self.spray;
+            if self.map.height(at.x, -at.z) > -0.4 {
+                continue;
+            }
+            // Drawn along by the fighter, or it would be out of sight at once
+            for side in [-1.0, 1.0] {
+                let out = vec3(side * self.rng.range(8.0, 20.0), self.rng.range(11.0, 21.0) * strength, 0.0) + vel * 0.82;
+                self.mist(at + Vec3::X * side * 5.5, out, 0.8, 0.9, 0.6 * strength, 24.0);
+            }
+        }
+    }
+
+    /// White drops in the air: spray and the foot of waterfalls.
+    fn mist(&mut self, pos: Vec3, vel: Vec3, size: f32, life: f32, thick: f32, fall: f32) {
+        let turn = self.rng.range(0.0, 6.28);
+        let color = Vec3::splat(0.95).lerp(vec3(0.45, 0.52, 0.85), self.level.look.night).extend(thick);
+        self.particles.push(Particle { pos, vel, life, span: life, size: (size, size * 3.0), color, kind: 3.0, turn, drag: 0.8, fall });
+    }
+
+    /// Falls burning, and bursts on the ground or sinks.
+    fn move_wrecks(&mut self, dt: f32) {
+        let mut wrecks = std::mem::take(&mut self.wrecks);
+        wrecks.retain_mut(|w| {
+            w.vel.y -= 38.0 * dt;
+            w.pos += w.vel * dt;
+            w.turn = (Quat::from_scaled_axis(w.spin * dt) * w.turn).normalize();
+            w.smoke -= dt;
+            if w.smoke <= 0.0 {
+                w.smoke = 0.05;
+                self.puff_smoke(w.pos, Vec3::Y * 3.0, 1.7, 1.7, 0.13);
+                self.particles.push(Particle { pos: w.pos, vel: w.vel * 0.7, life: 0.25, span: 0.25, size: (4.5, 1.5), color: Vec4::new(1.4, 0.6, 0.15, 0.9), kind: 0.0, turn: 0.0, drag: 0.0, fall: 0.0 });
+            }
+            let ground = self.map.height(w.pos.x, -w.pos.z);
+            if w.pos.y > ground.max(0.0) && !self.map.hits_object(w.pos, 1.0) {
+                return w.pos.z < self.player.pos.z + 60.0;
+            }
+            if ground < 0.0 && w.pos.y <= 0.0 {
+                for _ in 0..12 {
+                    let vel = vec3(self.rng.range(-9.0, 9.0), self.rng.range(12.0, 30.0), self.rng.range(-9.0, 9.0));
+                    self.mist(vec3(w.pos.x, 0.5, w.pos.z), vel, 2.0, 1.4, 0.8, 26.0);
+                }
+            } else {
+                self.explode(w.pos, 0.65);
+            }
+            false
+        });
+        wrecks.append(&mut self.wrecks);
+        self.wrecks = wrecks;
     }
 
     /// Burns every enemy missile and shot around the fighter, and mines too.
@@ -957,6 +1043,15 @@ impl Game {
             return;
         }
         self.explode(e.pos, if e.kind == Foe::Mine { 1.5 } else { 1.1 });
+        if let Some((model, size)) = match e.kind {
+            Foe::Drone => Some((Model::Drone, 1.35)),
+            Foe::Fighter => Some((Model::Raider, 1.0)),
+            _ => None,
+        } {
+            let spin = self.rng.dir() * self.rng.range(2.0, 4.5);
+            let vel = e.vel.clamp_length_max(120.0) * 0.6 + self.rng.dir() * 6.0 + Vec3::Y * 4.0;
+            self.wrecks.push(Wreck { model, pos: e.pos, vel, turn: Quat::IDENTITY, spin, size, smoke: 0.0 });
+        }
         for _ in 0..8 {
             let d = self.rng.dir();
             self.shards.push(Shard { pos: e.pos + d, vel: d * 28.0 + e.vel * 0.5 + Vec3::Y * 10.0, turn: Quat::IDENTITY, spin: d * 11.0, life: 1.8, size: 1.1, color: hex(0x59607a) });
@@ -1016,9 +1111,9 @@ impl Game {
             m.pos += m.vel * dt;
             m.smoke -= dt;
             if m.smoke <= 0.0 {
-                m.smoke = 0.016;
+                m.smoke = 0.008;
                 let back = m.pos - m.vel.normalize() * 2.4;
-                self.puff_smoke(back, Vec3::ZERO, 0.8, 0.8, 0.75);
+                self.puff_smoke(back, Vec3::ZERO, 1.2, 0.7, 0.75);
                 self.particles.push(Particle { pos: back, vel: m.vel * 0.8, life: 0.12, span: 0.12, size: (1.8, 0.4), color: Vec4::new(1.0, 0.6, 0.2, 1.0), kind: 0.0, turn: 0.0, drag: 0.0, fall: 0.0 });
             }
             let near = self.enemies.iter().any(|(_, e)| e.touched(from, m.pos, 3.0));
@@ -1072,16 +1167,23 @@ impl Game {
         }
     }
 
-    /// Where lava meets the river.
+    /// Where lava meets the river, and the mist of waterfalls.
     fn steam(&mut self, dt: f32) {
         let s = self.distance();
-        for i in 0..self.map.lava.len() {
-            let f = self.map.lava[i];
-            if !(-30.0..900.0).contains(&(f.s - s)) || !self.rng.chance(dt * 7.0) {
+        for i in 0..self.map.falls.len() {
+            let f = self.map.falls[i];
+            if !(-30.0..900.0).contains(&(f.s - s)) || !self.rng.chance(dt * if f.hot { 7.0 } else { 13.0 }) {
                 continue;
             }
             let pos = vec3(f.end.x, 1.5, f.end.z - f.wind(f.end) + self.rng.range(-11.0, 11.0));
             let vel = vec3(self.rng.range(-2.0, 2.0), self.rng.range(7.0, 12.0), 0.0);
+            if !f.hot {
+                // A cloud of drops stands over the pool
+                let foot = f.foot + vec3(-f.side * self.rng.range(2.0, 12.0), self.rng.range(0.0, 5.0), -f.wind(f.foot) + self.rng.range(-13.0, 13.0));
+                let vel = vec3(-f.side * self.rng.range(3.0, 9.0), self.rng.range(4.0, 11.0), self.rng.range(-4.0, 4.0));
+                self.mist(foot, vel, 5.0, 2.6, 0.30, 0.0);
+                continue;
+            }
             self.puff_smoke(pos, vel, 2.6, 2.2, 0.85);
             // Sparks where the fall hits the valley
             if f.s - s < 500.0 {
@@ -1102,19 +1204,20 @@ impl Game {
             Some(g) => g.range = (g.range + 25.0).max(range).min(420.0),
             None => self.glare(pos, Vec3::ZERO, BLAST, range, vec3(1.0, 0.55, 0.22) * 8.0),
         }
-        self.particles.push(Particle { pos, vel: Vec3::ZERO, life: 0.35, span: 0.35, size: (26.0 * size, 10.0 * size), color: Vec4::new(1.0, 0.75, 0.4, 1.2), kind: 0.0, turn: 0.0, drag: 0.0, fall: 0.0 });
-        self.particles.push(Particle { pos, vel: Vec3::ZERO, life: 0.6, span: 0.6, size: (3.0, 34.0 * size), color: Vec4::new(1.0, 0.8, 0.6, 0.8), kind: 2.0, turn: 0.0, drag: 0.0, fall: 0.0 });
-        for i in 0..(24.0 * size) as usize {
+        // A short white flash, a ring of air, then a ball of fire that turns into smoke and stays
+        self.particles.push(Particle { pos, vel: Vec3::ZERO, life: 0.16, span: 0.16, size: (30.0 * size, 14.0 * size), color: Vec4::new(1.6, 1.4, 1.1, 1.0), kind: 0.0, turn: 0.0, drag: 0.0, fall: 0.0 });
+        self.particles.push(Particle { pos, vel: Vec3::ZERO, life: 0.5, span: 0.5, size: (3.0, 32.0 * size), color: Vec4::new(1.0, 0.8, 0.6, 0.45), kind: 2.0, turn: 0.0, drag: 0.0, fall: 0.0 });
+        for i in 0..(16.0 * size.min(2.0)) as usize {
             let d = self.rng.dir();
-            let speed = self.rng.range(6.0, 26.0) * size;
-            let life = self.rng.range(0.7, 1.5);
-            // Fire first, soot around it
-            let color = [vec3(2.6, 1.5, 0.35), vec3(2.2, 0.75, 0.15), vec3(0.16, 0.14, 0.16)][i % 3];
+            let smoke = i % 3 == 2;
+            let speed = self.rng.range(8.0, 30.0) * size;
+            let life = if smoke { self.rng.range(2.0, 3.4) } else { self.rng.range(0.7, 1.3) };
+            let color = if smoke { Vec3::splat(self.rng.range(0.10, 0.17)) } else { [vec3(2.6, 1.35, 0.35), vec3(2.3, 0.8, 0.14)][i % 2] };
             let turn = self.rng.range(0.0, 6.28);
-            let life = if i % 3 == 2 { life * 1.6 } else { life };
-            self.particles.push(Particle { pos: pos + d * 2.0 * size, vel: d * speed + Vec3::Y * 5.0, life, span: life, size: (2.6 * size, 5.5 * size), color: color.extend(1.0), kind: 1.0, turn, drag: 2.2, fall: -4.0 });
+            let (from, to) = if smoke { (4.0, 11.0) } else { (3.6, 7.5) };
+            self.particles.push(Particle { pos: pos + d * 2.0 * size, vel: d * speed + Vec3::Y * 4.0, life, span: life, size: (from * size, to * size), color: color.extend(if smoke { 0.75 } else { 1.0 }), kind: 1.0, turn, drag: 2.8, fall: if smoke { -5.0 } else { -3.0 } });
         }
-        for _ in 0..(22.0 * size) as usize {
+        for _ in 0..(14.0 * size) as usize {
             let vel = self.rng.dir() * self.rng.range(30.0, 90.0) * size.sqrt();
             let life = self.rng.range(0.4, 1.0);
             self.particles.push(Particle { pos, vel, life, span: life, size: (1.3, 0.2), color: Vec4::new(2.0, 1.1, 0.4, 1.0), kind: 0.0, turn: 0.0, drag: 1.2, fall: 30.0 });
@@ -1179,9 +1282,12 @@ impl Game {
         }
         at.y = at.y.max(self.map.surface(at.x, -at.z) + 2.5);
         let look = if matches!(self.phase, Phase::Flying) { look } else { old.look.lerp(look, ease(6.0)) };
+        // Wider the faster it goes
+        let speed = (-p.vel.z / self.level.speed).clamp(0.65, 1.55);
+        self.fov += (60.0 + 34.0 * (speed - 1.0) - self.fov) * ease(3.0);
         let shake = vec3((self.time * 61.0).sin(), (self.time * 73.0).cos(), 0.0) * self.shake.min(2.5) * 0.45;
         let up = Quat::from_rotation_z(p.roll * 0.22) * Vec3::Y;
-        self.camera = Camera { eye: at + shake * dt.min(1.0) * 20.0, look: look + shake, up, fov: 60.0 + 15.0 * p.boost };
+        self.camera = Camera { eye: at + shake * dt.min(1.0) * 20.0, look: look + shake, up, fov: self.fov };
     }
 
     /// True while the search light of a battleship holds the fighter.
@@ -1361,13 +1467,16 @@ impl Game {
         lights.retain(|l| l.pos.distance(eye) < l.range + 1500.0);
         lights.sort_by(|a, b| weight(b).total_cmp(&weight(a)));
         lights.truncate(8);
-        for f in self.map.lava.iter().filter(|f| (-40.0..700.0).contains(&(f.s - s))) {
+        for f in self.map.falls.iter().filter(|f| self.level.lava && (-40.0..700.0).contains(&(f.s - s))) {
             let flicker = 0.9 + 0.1 * (self.time * 5.0 + f.s).sin();
             let pos = f.foot + vec3(-f.side * 16.0, 10.0, -f.wind(f.foot));
             lights.push(Light { pos, range: 120.0, color: vec3(1.0, 0.32, 0.07) * 3.2 * flicker, cone: -2.0, dir: Vec3::Y, ring: 0.0 });
         }
         self.spot_lights(&mut models, &mut lights, &mut glows);
         self.birds(&mut models);
+        for w in &self.wrecks {
+            models.push((w.model, Instance::new(w.pos, w.turn, Vec3::splat(w.size), one * 0.45, 0.0)));
+        }
         for d in &self.shards {
             models.push((Model::Shard, Instance::new(d.pos, d.turn, Vec3::splat(d.size), d.color, 0.0)));
         }
@@ -1387,11 +1496,6 @@ impl Game {
             let at = vec3(self.map.way(self.map.length).x, 70.0, -self.map.length);
             models.push((Model::Gate, Instance::new(at, Quat::from_rotation_z(self.time * 0.15), one, one, 0.0)));
         }
-        for &(at, size, turn) in &self.clouds {
-            if -at.z > s - 50.0 && -at.z < s + VIEW {
-                models.push((Model::Cloud, Instance::new(at, Quat::from_rotation_y(turn), Vec3::splat(size), one, 0.0)));
-            }
-        }
         let ahead = (self.camera.look - eye).normalize();
         let puffs = self
             .particles
@@ -1407,7 +1511,9 @@ impl Game {
                 } else {
                     color.w *= 1.0 - t;
                 }
-                Puff { pos: p.pos, size: lerp(p.size.0, p.size.1, if p.kind == 2.0 { t.sqrt() } else { t }), color, kind: [p.kind, p.turn, (p.turn * 0.159).fract(), 0.0] }
+                // Mist is drawn like smoke
+                let kind = if p.kind == 3.0 { 1.0 } else { p.kind };
+                Puff { pos: p.pos, size: lerp(p.size.0, p.size.1, if p.kind == 2.0 { t.sqrt() } else { t }), color, kind: [kind, p.turn, (p.turn * 0.159).fract(), 0.0] }
             })
             .chain(glows)
             .collect();
@@ -1612,6 +1718,36 @@ mod tests {
     }
 
     #[test]
+    fn shot_down_enemies_fall_to_the_ground() {
+        let mut g = game(0, 5);
+        put(&mut g, Foe::Drone, vec3(0.0, 0.0, -150.0));
+        let id = g.enemies[0].0;
+        g.destroy(id, true);
+        assert_eq!(g.wrecks.len(), 1);
+        let high = g.wrecks[0].pos.y;
+        for _ in 0..30 {
+            g.move_wrecks(1.0 / 60.0);
+        }
+        assert!(g.wrecks.first().is_none_or(|w| w.pos.y < high));
+        for _ in 0..240 {
+            g.move_wrecks(1.0 / 60.0);
+        }
+        assert!(g.wrecks.is_empty(), "it bursts or sinks");
+    }
+
+    #[test]
+    fn low_flight_over_water_throws_up_spray() {
+        let mut g = game(1, 1);
+        let s = (0..1200).map(|i| i as f32 * 10.0).find(|&s| g.map.height(g.map.way(s).x, s + 12.0) < -3.0).unwrap();
+        for (high, some) in [(8.0, true), (60.0, false)] {
+            g.particles.clear();
+            g.player.pos = vec3(g.map.way(s).x, high, -s);
+            g.splash_behind(0.1);
+            assert_eq!(!g.particles.is_empty(), some, "at {high} m");
+        }
+    }
+
+    #[test]
     fn the_search_light_can_be_shaken_off() {
         let caught = |turn: f32| {
             let mut g = game(0, 1);
@@ -1663,8 +1799,9 @@ mod tests {
             let mut g = ship(1);
             dead.iter().for_each(|&i| g.enemies[0].1.parts[i] = 0.0);
             let mut n = 0;
-            for _ in 0..200 {
+            for _ in 0..1500 {
                 g.sounds.clear();
+                g.player.shield = 1e6;
                 g.player.pos.z = g.enemies[0].1.pos.z + 500.0;
                 g.next_foe = usize::MAX;
                 g.next_ship = usize::MAX;
@@ -1675,7 +1812,9 @@ mod tests {
             n
         };
         assert_eq!(shots(&GUNS), 0, "no guns, no shots");
-        assert!(shots(&[GUNS[0]]) < shots(&[]), "fewer guns, fewer shots");
+        let (one, all) = (shots(&[GUNS[0]]), shots(&[]));
+        println!("shots in 25 s: {one} with one gun, {all} with all");
+        assert!(one < all, "fewer guns, fewer shots");
         shots(&[LIGHT]);
 
         let mut g = ship(1);

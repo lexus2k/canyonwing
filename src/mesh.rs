@@ -25,7 +25,7 @@ macro_rules! models {
     };
 }
 models!(
-    Tree, TreeFar, Pine, PineFar, Palm, Cactus, Crystal, Rock, Tower, Needle, Twist, Saucer, Pyramid, Dome, Cloud, Fighter, Flame, Raider, Drone, Turret, Mine, Missile,
+    Tree, TreeFar, Pine, PineFar, Palm, Cactus, Crystal, Rock, Tower, Needle, Twist, Saucer, Pyramid, Dome, Fighter, Flame, Raider, Drone, Turret, Mine, Missile,
     Bolt, Ring, Gate, Shard, Cross, Rocket, Launcher, Battleship, Beam, Steps, StepsFar, Twin, TwinFar, Drum, DrumFar, Cluster, ClusterFar, Crown, House, HouseFar, Arch, Boat, Bird
 );
 
@@ -505,12 +505,6 @@ pub fn build(model: Model) -> Vec<Vertex> {
             b.lathe(Vec3::ZERO, 20, &[(0.2, 0.985), (0.225, 0.985)], false);
             b.p = paint(0x86c8e8).gloss(1.0).glow(0.18).windows();
             b.ball(vec3(0.0, 0.18, 0.0), vec3(0.88, 0.75, 0.88), 16, 10, false);
-        }
-        Model::Cloud => {
-            b.p = paint(0xffffff).glow(0.2);
-            for (x, y, z, r) in [(0.0, 0.0, 0.0, 26.0), (26.0, -4.0, 6.0, 18.0), (-27.0, -3.0, -4.0, 20.0), (10.0, 3.0, 17.0, 17.0), (-10.0, 4.0, -16.0, 18.0), (45.0, -8.0, 2.0, 10.0), (-46.0, -8.0, 2.0, 11.0)] {
-                b.ball(vec3(x, y, z), vec3(r, r * 0.55, r), 12, 8, true);
-            }
         }
         Model::Fighter => fighter(&mut b),
         Model::Flame => {

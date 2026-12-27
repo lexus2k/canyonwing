@@ -110,15 +110,18 @@ pub struct Lamp {
     pub phase: f32,
 }
 
-/// A stream of lava that comes down a canyon wall and ends in the river.
+/// A stream of lava or water that comes down a canyon wall and ends in the river.
 #[derive(Clone, Copy, Debug)]
-pub struct Lava {
+pub struct Fall {
     /// Distance along the route.
     pub s: f32,
     /// Which wall: -1 left, 1 right.
     pub side: f32,
-    /// How far from the river it begins.
+    /// Lava, or water.
+    pub hot: bool,
+    /// How far from the river it begins, and where it ends.
     pub reach: f32,
+    pub until: f32,
     /// Where it meets the water, and the foot of the wall.
     pub end: Vec3,
     pub foot: Vec3,
@@ -145,7 +148,7 @@ pub struct Map {
     pub ships: Vec<(Vec3, f32)>,
     pub gifts: Vec<(Gift, Vec3)>,
     pub lamps: Vec<Lamp>,
-    pub lava: Vec<Lava>,
+    pub falls: Vec<Fall>,
     /// Where birds sit, sorted.
     pub flocks: Vec<Vec3>,
     /// Bird's eye picture: one column per row of ground, `PICTURE` pixels high.
@@ -169,9 +172,16 @@ fn columns() -> Vec<f32> {
     right.iter().rev().map(|x| -x).chain([0.0]).chain(right.iter().copied()).collect()
 }
 
-impl Lava {
+/// Waterfalls drop from about this height; the shader knows it.
+const CLIFF: f32 = 125.0;
+
+impl Fall {
     /// How far the stream winds to the side at some place; the shader knows the same curve.
     pub fn wind(&self, p: Vec3) -> f32 {
+        if !self.hot {
+            // Winds down the slope above and falls straight from the cliff
+            return (p.y.max(CLIFF) / 31.0 + self.s * 0.7).sin() * 5.0;
+        }
         let down = p.y + p.x * self.side;
         (down / 23.0 + self.s * 0.7).sin() * 7.0 + (down / 9.7 + self.s * 1.3).sin() * 2.2
     }
@@ -248,11 +258,11 @@ impl Map {
             }
         });
 
-        let mut m = Map { level, seed, length: l.length, xs, rows, heights, extra, ways, zones, objects: vec![], foes: vec![], ships: vec![], gifts: vec![], lamps: vec![], lava: vec![], flocks: vec![], picture: vec![] };
+        let mut m = Map { level, seed, length: l.length, xs, rows, heights, extra, ways, zones, objects: vec![], foes: vec![], ships: vec![], gifts: vec![], lamps: vec![], falls: vec![], flocks: vec![], picture: vec![] };
+        m.pour(l);
         m.shade();
         progress.store(75, Ordering::Relaxed);
         m.objects = vec![vec![]; (rows - 1) / CHUNK];
-        m.pour_lava(l);
         m.plant(l, noise, &mixes, &mut rng);
         m.drop_rocks(l);
         m.build_cities(l, &mixes, &mut rng);
@@ -354,19 +364,16 @@ impl Map {
     }
 
     /// A few falls in every canyon; own random numbers, so the rest of a map stays as it was.
-    fn pour_lava(&mut self, l: &Level) {
-        if !l.lava {
-            return;
-        }
+    fn pour(&mut self, l: &Level) {
         let mut rng = Rng::new(self.seed.wrapping_mul(389) ^ 0x1a7a);
-        for (i, &(from, kind)) in self.zones.iter().enumerate() {
+        for (i, &(from, kind)) in self.zones.clone().iter().enumerate() {
             let to = self.zones.get(i + 1).map_or(self.length, |z| z.0);
             let mut s = from + rng.range(180.0, 350.0);
             while kind == Zone::Canyon && s < to - 150.0 {
                 let mut side = rng.sign();
                 for _ in 0..2 {
-                    if let Some(f) = self.fall(s, side) {
-                        self.lava.push(f);
+                    if let Some(f) = if l.lava { self.fall(s, side) } else { self.waterfall(s, side) } {
+                        self.falls.push(f);
                         break;
                     }
                     side = -side;
@@ -377,7 +384,7 @@ impl Map {
     }
 
     /// None where the wall is too low.
-    fn fall(&self, s: f32, side: f32) -> Option<Lava> {
+    fn fall(&self, s: f32, side: f32) -> Option<Fall> {
         // The shader works out this place again: on a row, an even one for the left wall
         let s = (((s / ROW - side.max(0.0)) / 2.0).round() * 2.0 + side.max(0.0)) * ROW;
         let w = self.way(s);
@@ -387,22 +394,68 @@ impl Map {
         };
         let find = |h: f32| (0..100).map(|i| i as f32 * 3.0).find(|&o| at(o).y > h);
         let reach = find(125.0)?;
-        Some(Lava { s, side, reach: reach + 20.0, end: at(0.0), foot: at(find(28.0)?) })
+        Some(Fall { s, side, hot: true, reach: reach + 20.0, until: -14.0, end: at(0.0), foot: at(find(28.0)?) })
     }
 
-    /// Whether lava may flow here, and how far along the route its middle is away. The distance
+    /// Cuts a cliff into the wall, with a pool below it and a brook to the river. Only takes ground
+    /// away, so the route stays free. None where no high ground lies behind the wall.
+    fn waterfall(&mut self, s: f32, side: f32) -> Option<Fall> {
+        let mid = ((s - START) / ROW).round() as usize;
+        let s = START + mid as f32 * ROW;
+        let w = self.way(s);
+        let n = self.xs.len();
+        let off = |x: f32| (x - w.river) * side - w.river_half;
+        // Columns from the river outwards
+        let mut out: Vec<usize> = (0..n).filter(|&c| off(self.xs[c]) > 0.0).collect();
+        out.sort_by(|&a, &b| off(self.xs[a]).total_cmp(&off(self.xs[b])));
+        let high = |k: usize| out.get(k).map(|&c| self.heights[mid * n + c]);
+        let top = (0..out.len()).find(|&k| high(k) > Some(115.0))?;
+        // Up to where the wall ends
+        let rim = (top..top + 14).take_while(|&k| high(k + 1) > high(k)).last().map_or(top, |k| k + 1);
+        if rim < top + 2 || high(top) > Some(215.0) || (1..5).any(|k| high(rim + k).is_none_or(|h| h < 130.0)) {
+            return None;
+        }
+        let lip = off(self.xs[out[top]]);
+        let foot = off(self.xs[out[top - 1]]);
+        if !(25.0..330.0).contains(&foot) {
+            return None;
+        }
+        for r in mid - 5..=mid + 5 {
+            let ds = (r as f32 - mid as f32) * ROW;
+            for c in 0..n {
+                let o = off(self.xs[c]);
+                if !(-8.0..lip - 0.5).contains(&o) {
+                    continue;
+                }
+                let h = &mut self.heights[r * n + c];
+                let dig = |h: f32, to: f32, k: f32| h.min(lerp(h, to, k));
+                // The alcove, the pool in it, the brook
+                *h = dig(*h, 8.0, smoothstep(48.0, 22.0, ds.abs()));
+                let pool = (ds / 25.0).hypot((o - foot + 14.0) / 27.0);
+                *h = dig(*h, -6.0, smoothstep(1.25, 0.65, pool));
+                if o < foot - 14.0 {
+                    let bend = (o / 19.0 + s).sin() * 7.0 * smoothstep(0.0, 30.0, foot - o);
+                    *h = dig(*h, -3.5, smoothstep(17.0, 5.0, (ds - bend).abs()));
+                }
+            }
+        }
+        let place = |o: f32, y: f32| vec3(w.river + side * (w.river_half + o), y, -s);
+        Some(Fall { s, side, hot: false, reach: off(self.xs[out[rim]]) + 12.0, until: foot - 12.0, end: place(0.0, 0.0), foot: place(foot + 1.0, 0.5) })
+    }
+
+    /// Whether lava or water may flow here, and how far along the route its middle is away. The distance
     /// reaches further than the lava, for the space between the points of the ground.
-    pub fn lava_at(&self, x: f32, s: f32) -> (bool, Option<f32>) {
-        let i = self.lava.partition_point(|f| f.s < s - 64.0);
-        let Some(f) = self.lava.get(i).filter(|f| f.s <= s + 64.0) else { return (false, None) };
+    pub fn fall_at(&self, x: f32, s: f32) -> (bool, Option<f32>) {
+        let i = self.falls.partition_point(|f| f.s < s - 64.0);
+        let Some(f) = self.falls.get(i).filter(|f| f.s <= s + 64.0) else { return (false, None) };
         let w = self.way(f.s);
         let o = (x - w.river) * f.side - w.river_half;
-        ((s - f.s).abs() <= 50.0 && (-14.0..f.reach).contains(&o), Some(s - f.s))
+        ((s - f.s).abs() <= 50.0 && (f.until..f.reach).contains(&o), Some(s - f.s))
     }
 
-    /// Too hot for anything to stand there.
+    /// Too hot or too wet for anything to stand there.
     fn burnt(&self, x: f32, s: f32) -> bool {
-        let (lava, off) = self.lava_at(x, s);
+        let (lava, off) = self.fall_at(x, s);
         lava && off.is_some_and(|d| d.abs() < 36.0)
     }
 
@@ -1104,20 +1157,30 @@ mod tests {
     }
 
     #[test]
-    fn lava_flows_down_the_walls_of_the_red_canyon() {
+    fn lava_and_water_fall_down_the_canyon_walls() {
         for level in 0..4 {
             for seed in 0..4 {
                 let m = map(level, seed);
-                assert_eq!(m.lava.is_empty(), !levels()[level].lava, "level {level} seed {seed}");
-                assert!(m.lava.windows(2).all(|w| w[0].s + 120.0 < w[1].s), "sorted and apart");
-                for f in &m.lava {
+                let canyon = m.zones.iter().any(|z| z.1 == Zone::Canyon);
+                assert!(!m.falls.is_empty() || !canyon, "level {level} seed {seed}");
+                assert!(m.falls.windows(2).all(|w| w[0].s + 120.0 < w[1].s), "sorted and apart");
+                for f in &m.falls {
+                    assert_eq!(f.hot, levels()[level].lava);
+                    if !f.hot {
+                        let at = |back: f32| m.height(f.foot.x + f.side * back, f.s);
+                        assert!(at(-6.0) < -2.0, "{f:?} has a pool");
+                        assert!(at(14.0) > 100.0, "{f:?} has a cliff: {}", at(14.0));
+                        let w = m.way(f.s);
+                        assert!((0..20).all(|i| (-2..=2).any(|r| m.height(lerp(w.river, f.foot.x, i as f32 / 20.0), f.s + r as f32 * 5.0) < 0.5)), "{f:?} has a brook");
+                        continue;
+                    }
                     let top = m.way(f.s);
                     let x = top.river + f.side * (top.river_half + f.reach - 21.0);
-                    assert_eq!(m.lava_at(x, f.s), (true, Some(0.0)));
+                    assert_eq!(m.fall_at(x, f.s), (true, Some(0.0)));
                     assert_eq!((f.s / ROW).rem_euclid(2.0), f.side.max(0.0), "the shader finds the side by this");
                     assert!(m.height(x, f.s) > 100.0, "{f:?}: {}", m.height(x, f.s));
                     assert!(f.end.y < 12.0, "{f:?} ends at the river");
-                    assert!(!m.lava_at(top.river - f.side * 40.0, f.s).0, "one wall only");
+                    assert!(!m.fall_at(top.river - f.side * 40.0, f.s).0, "one wall only");
                 }
             }
         }

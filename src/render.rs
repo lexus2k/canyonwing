@@ -37,16 +37,18 @@ struct Globals {
     water: [Vec4; 2],
     planet: Vec4,
     storm: Vec4,
+    air: Vec4,
     shadow: Vec4,
     lamps: [Light; LIGHTS],
 }
 
 /// A flash every few seconds, always the same ones at the same time: direction, strength, shape.
 fn lightning(time: f32) -> Vec4 {
-    let turn = (time / 7.5).floor();
+    const EVERY: f32 = 3.75;
+    let turn = (time / EVERY).floor();
     let mut rng = Rng::new(turn as u64 * 77 + 5);
-    let (wait, side, shape) = (rng.range(0.5, 5.5), rng.range(-0.42, 0.42), rng.range(0.0, 90.0));
-    let t = time - turn * 7.5 - wait;
+    let (wait, side, shape) = (rng.range(0.2, 2.7), rng.range(-0.42, 0.42), rng.range(0.0, 90.0));
+    let t = time - turn * EVERY - wait;
     // It flickers: a short one, then a longer one
     let pulse = |t: f32, k: f32| if t > 0.0 { (-t * k).exp() } else { 0.0 };
     let strength = pulse(t, 16.0) * 0.7 + pulse(t - 0.16, 5.0);
@@ -480,6 +482,8 @@ impl Renderer {
         };
         let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         let chunks = (map.rows - 1) / CHUNK;
+        // How near the foot of a waterfall is
+        let foam = |x: f32, s: f32| map.falls.iter().filter(|f| !f.hot).map(|f| 1.0 - (x - f.foot.x).hypot(s - f.s) / 48.0).fold(0.0, f32::max);
         let mut ground = Vec::with_capacity(chunks * (CHUNK + 1) * n);
         let (mut water, mut water_index, mut water_parts) = (vec![], vec![], vec![]);
         for k in 0..chunks {
@@ -487,9 +491,9 @@ impl Renderer {
                 for c in 0..n {
                     let h = map.heights[r * n + c];
                     let e = map.extra[r * n + c];
-                    // There is no city beside lava: a small city share marks the ground it flows over
-                    let (lava, off) = map.lava_at(map.xs[c], START + r as f32 * ROW);
-                    let city = if lava { 0.2 } else { e[1] };
+                    // There is no city beside a fall: a small city share marks the ground it flows over
+                    let (fall, off) = map.fall_at(map.xs[c], START + r as f32 * ROW);
+                    let city = if fall { 0.2 } else { e[1] };
                     let extra = [byte(e[0]), byte(city), byte(-h / 32.0), off.map_or(0, |d| byte(0.5 + d / 136.0))];
                     ground.push(GroundVertex { pos: [map.xs[c], h, -(START + r as f32 * ROW)], normal: normal(r, c).into(), extra });
                 }
@@ -504,7 +508,7 @@ impl Renderer {
                     let base = water.len() as u32;
                     for (r, c) in corners {
                         let h = map.heights[r * n + c];
-                        water.push(GroundVertex { pos: [map.xs[c], 0.0, -(START + r as f32 * ROW)], normal: [0.0, 1.0, 0.0], extra: [255, 0, byte(-h / 32.0), 0] });
+                        water.push(GroundVertex { pos: [map.xs[c], 0.0, -(START + r as f32 * ROW)], normal: [0.0, 1.0, 0.0], extra: [255, 0, byte(-h / 32.0), byte(foam(map.xs[c], START + r as f32 * ROW))] });
                     }
                     water_index.extend([0, 1, 2, 1, 3, 2].map(|i| base + i));
                 }
@@ -664,11 +668,12 @@ impl Renderer {
             sky_low: hex(l.sky_low).extend(l.snow_line),
             grass: l.grass.map(|c| hex(c).extend(land.level.steps)),
             rock: l.rock.map(|c| hex(c).extend(l.neon as i32 as f32)),
-            sand: hex(l.sand).extend(0.0),
+            sand: hex(l.sand).extend(land.level.lava as i32 as f32),
             snow: hex(l.snow).extend(0.0),
             water: l.water.map(|c| hex(c).extend(0.0)),
             planet: hex(l.planet).extend(0.0),
             storm: if l.storm { lightning(f.time) } else { Vec4::ZERO },
+            air: l.air.into(),
             shadow: Vec4::new(1.0 / self.shadow_size as f32, radii[0] * 2.0 / self.shadow_size as f32, radii[1] * 2.0 / self.shadow_size as f32, VIEW),
             lamps,
         };
@@ -707,7 +712,7 @@ impl Renderer {
             }
             pass.set_pipeline(&self.shadow_model);
             self.objects(&mut pass, land, &list, f.camera.eye, i == 1);
-            self.moving(&mut pass, groups, |m| !matches!(m, Model::Flame | Model::Bolt | Model::Cloud | Model::Gate | Model::Beam));
+            self.moving(&mut pass, groups, |m| !matches!(m, Model::Flame | Model::Bolt | Model::Gate | Model::Beam));
         }
     }
 

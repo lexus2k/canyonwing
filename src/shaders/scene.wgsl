@@ -47,7 +47,7 @@ fn lava(p: vec3f, off: f32) -> Lava {
     let own = row * 10.0;
     let down = p.y + p.x * side;
     let t = g.eye.w;
-    // Winds down the wall; `Lava::wind` in map.rs
+    // Winds down the wall; `Fall::wind` in map.rs
     let mid = sin(down / 23.0 + own * 0.7) * 7.0 + sin(down / 9.7 + own * 1.3) * 2.2;
     // Parts around an island of rock and joins again
     let island = 58.0 + 26.0 * hash(vec2f(row, 5.0));
@@ -83,6 +83,46 @@ fn lava(p: vec3f, off: f32) -> Lava {
     tone = mix(tone, vec3f(0.10, 0.018, 0.012) + vec3f(0.5, 0.07, 0.01) * smoothstep(0.13, 0.05, crack), plate);
     let rim = smoothstep(0.30, 0.46, bank) * (1.0 - melt);
     o.light = tone * melt + vec3f(0.45, 0.07, 0.01) * rim;
+    return o;
+}
+
+struct Stream {
+    color: vec3f,
+    // How much of it covers the ground, and how wet the ground beside it is
+    cover: f32,
+    wet: f32,
+    foam: f32,
+}
+
+// A waterfall: rapids on the slope above, then a free fall from a cliff, see `waterfall` in map.rs.
+// `begin` goes from 0 to 1 where the water springs
+fn stream(p: vec3f, off: f32, begin: f32, far: f32) -> Stream {
+    let s = -p.z;
+    let own = round((s - off) / 10.0) * 10.0;
+    let t = g.eye.w;
+    let d = s - own - sin(max(p.y, 125.0) / 31.0 + own * 0.7) * 5.0;
+    let free = 1.0 - smoothstep(112.0, 135.0, p.y);
+    // Spreads on the way down
+    let half_wide = (mix(7.5, 12.0, free) + 5.0 * free * (1.0 - p.y / 125.0)) * begin;
+    let rough = (noise(vec2f(s / 2.4, p.y / 24.0 + t * 1.3)) - 0.5) * mix(0.5, 0.75, free);
+    let bank = 1.0 - abs(d) / max(half_wide, 0.01) + rough;
+    // Threads of water, thick and fine; the fine ones would flicker far away
+    let fall = p.y / 24.0 + t * 3.0;
+    let fine = mix(noise(vec2f(s / 0.42 + 7.0, fall * 1.6)), 0.5, smoothstep(140.0, 420.0, far));
+    let threads = noise(vec2f(s / 1.25, fall)) * 0.6 + fine * 0.4;
+    let gusts = noise(vec2f(s / 5.0 + own, p.y / 34.0 + t * 1.7));
+    // Rock shows between the strands
+    let gap = smoothstep(0.40, 0.28, noise(vec2f(s / 3.3 + own * 0.37, p.y / 75.0 + t * 0.12))) * smoothstep(0.0, 25.0, p.y) * free;
+    // White steps where the slope breaks the water
+    let steps = smoothstep(0.35, 0.60, noise(vec2f(s / 6.0 + 3.0, p.y / 6.5 + 0.6 * sin(s / 3.0) + t * 0.5)));
+    var o: Stream;
+    o.cover = smoothstep(0.02, 0.22, bank) * (1.0 - 0.9 * gap);
+    o.wet = smoothstep(-0.9, 0.0, bank);
+    let white = mix(0.35 + 0.65 * steps, 1.0, free) * smoothstep(0.18, 0.62, threads * 0.65 + gusts * 0.35);
+    // All white where it strikes the pool
+    o.foam = max(white, smoothstep(26.0, 4.0, p.y));
+    let deep = mix(g.water0.rgb, g.water1.rgb, 0.35) * 0.75 + 0.10;
+    o.color = mix(deep, mix(vec3f(0.93, 0.97, 1.0), g.water0.rgb * 0.5 + 0.5, 0.45 * g.sky_top.a), o.foam);
     return o;
 }
 
@@ -244,10 +284,19 @@ fn fs_ground(i: Ground) -> @location(0) vec4f {
     }
     var bumpy = normalize(n + chisel);
     if i.extra.w > 0.02 && i.extra.y > 0.1 && p.y > -3.0 {
-        let l = lava(p, (i.extra.w - 0.5) * 136.0);
-        c = mix(c, vec3f(0.05, 0.036, 0.036) * (0.7 + 0.6 * small), l.burnt);
-        glow += l.light;
-        bumpy = normalize(bumpy + vec3f(0.0, 0.0, l.lean));
+        let off = (i.extra.w - 0.5) * 136.0;
+        if g.sand.a > 0.5 {
+            let l = lava(p, off);
+            c = mix(c, vec3f(0.05, 0.036, 0.036) * (0.7 + 0.6 * small), l.burnt);
+            glow += l.light;
+            bumpy = normalize(bumpy + vec3f(0.0, 0.0, l.lean));
+        } else {
+            let w = stream(p, off, smoothstep(0.10, 0.19, i.extra.y), far);
+            c = mix(c * mix(1.0, 0.55, w.wet), w.color, w.cover);
+            // Water in the shade of the walls still catches the sky
+            glow += w.color * w.cover * mix(g.sky_low.rgb, vec3f(0.7), 0.55) * mix(0.42, 0.62, w.foam);
+            bumpy = normalize(mix(bumpy, smooth_n, w.cover * 0.8));
+        }
     }
     // Slow shadows of clouds
     let cloud = 1.0 - 0.32 * smoothstep(0.50, 0.62, fbm(p.xz / 620.0 + g.eye.w * 0.004)) * (1.0 - g.sky_top.a);
@@ -280,7 +329,17 @@ fn fs_water(i: Ground) -> @location(0) vec4f {
     c += g.sun_color.rgb * smoothstep(0.2, 0.55, glint) * 1.8 * sh;
     let edge = depth + (a - 0.5) * 1.6 + sin(t * 1.3 + depth * 2.6) * 0.35;
     let foam = 1.0 - smoothstep(0.7, 1.1, edge);
-    c = mix(c, vec3f(0.95) * light, foam * 0.85);
+    // Boiling water below a waterfall, with rings that run outwards
+    if i.extra.w > 0.02 {
+        let near = i.extra.w + (a - 0.5) * 0.30 + (b - 0.5) * 0.22;
+        let rings = smoothstep(0.72, 0.95, sin(i.extra.w * 34.0 + t * 5.0 + a * 4.0)) * smoothstep(0.12, 0.5, i.extra.w) * 0.5;
+        c = mix(c, vec3f(0.95) * (light + 0.12), max(smoothstep(0.52, 0.72, near), rings) * 0.9);
+    }
+    // Waves roll in from deeper water and break up on the way
+    let roll = fract(depth * 0.30 + t * 0.10 + (b - 0.5) * 0.5);
+    let wave = smoothstep(0.86, 0.94, roll) * smoothstep(1.0, 0.97, roll) * smoothstep(5.0, 1.0, depth) * smoothstep(0.38, 0.55, a) * fade;
+    c = mix(c, vec3f(0.95) * light, max(foam * 0.85, wave * 0.6));
+    c += flash(p, n) * (g.water0.rgb * 0.7 + 0.15);
     c += lamp_light(p, n) * 0.2 * (1.0 + 2.5 * smoothstep(0.075, 0.03, abs(a - b)));
     let alpha = max(mix(0.62, 0.97, smoothstep(0.0, 9.0, depth)), foam);
     return vec4f(fog(c, p), alpha);
@@ -412,7 +471,7 @@ fn vs_sky(@builtin(vertex_index) k: u32) -> Full {
     return Full(vec4f(q, 1.0, 1.0), q);
 }
 
-// A bolt behind the mountains and the light around it; only the sky shines, so all in front is dark
+// A bolt behind the mountains and the light around it; `flash` lights the land
 fn lightning(side: f32, high: f32) -> vec3f {
     let k = g.storm.z;
     let glow = exp(-side * side * 5.0) * exp(-max(high, 0.0) * 4.5) * g.storm.y;
@@ -420,7 +479,76 @@ fn lightning(side: f32, high: f32) -> vec3f {
     let limb = path + max(0.24 - high, 0.0) * (0.55 + 0.5 * noise(vec2f(high * 30.0, k + 21.0))) * select(-1.0, 1.0, fract(k) > 0.5);
     let bolt = smoothstep(0.0040, 0.0010, abs(side - path)) * smoothstep(0.50, 0.40, high)
         + smoothstep(0.0026, 0.0006, abs(side - limb)) * step(high, 0.24) * 0.7;
-    return vec3f(0.42, 0.46, 1.0) * glow * 0.75 + vec3f(1.6, 1.7, 2.4) * bolt * g.storm.y;
+    return vec3f(0.42, 0.46, 1.0) * glow * 0.75 + vec3f(3.2, 3.4, 4.6) * bolt * g.storm.y;
+}
+
+// One simple cloud: a few round heaps side by side on a flat bottom. `p` is measured from the middle
+// of the bottom, in half widths. Gives how deep inside it is, and the light on it
+fn heap(p: vec2f, k: f32, light: vec2f) -> vec2f {
+    var deep = -1.0;
+    var shine = 0.0;
+    var all = 0.0001;
+    for (var i = 0; i < 5; i++) {
+        let x = (f32(i) - 2.0) * 0.36 + (fract(k * (13.0 + f32(i) * 7.0)) - 0.5) * 0.14;
+        let r = (0.40 + 0.16 * fract(k * (31.0 + f32(i) * 11.0))) * (1.0 - 0.62 * x * x);
+        let o = (p - vec2f(x, r * 0.45)) / r;
+        let d = (1.0 - length(o)) * r;
+        let w = exp(d * 16.0);
+        deep = max(deep, d);
+        shine += dot(o, light) * w;
+        all += w;
+    }
+    return vec2f(min(deep, p.y * 0.30 + 0.03), shine / all);
+}
+
+fn clouds(under: vec3f, d: vec3f, night: f32) -> vec3f {
+    var c = under;
+    let side = atan2(d.x, -d.z);
+    let near_sun = max(dot(d, g.sun.xyz), 0.0);
+    // Thin veil high above, drawn out by the wind
+    let v = d.xz / (d.y + 0.22);
+    let w = vec2f(v.x * 0.9 + v.y * 0.35, v.y * 0.9 - v.x * 0.35);
+    let veil = fbm(vec2f(w.x * 0.8 + noise(w * 1.3) * 0.7, w.y * 3.6) + g.eye.w * 0.006);
+    c = mix(c, mix(g.sky_low.rgb, g.sun_color.rgb, 0.5) * 1.05, smoothstep(0.46, 0.78, veil) * smoothstep(0.04, 0.22, d.y) * 0.6 * g.air.y);
+    // Two rows of single clouds, the far one small and pale
+    let light = normalize(vec2f(g.sun.x * 0.7, g.sun.y + 0.3));
+    let warm = mix(vec3f(1.0), g.sun_color.rgb, 0.5) * mix(vec3f(1.45), vec3f(0.20, 0.20, 0.36), night);
+    let cool = mix(mix(g.sky_top.rgb, g.sky_low.rgb, 0.7), vec3f(0.75), 0.35) * mix(vec3f(1.15), vec3f(0.17, 0.17, 0.30), night);
+    // On a flat picture far ahead, so that their bottoms stay level
+    let ahead = max(-d.z, 0.05);
+    let flat_sky = d.xy / ahead;
+    for (var i = 0; i < 2; i++) {
+        let row = f32(i);
+        let cell = mix(0.30, 0.50, row);
+        let u = flat_sky.x / cell + row * 7.3 + 20.0 - g.eye.z * mix(0.00004, 0.00008, row);
+        let k = hash(vec2f(floor(u), 3.0 + row));
+        if k > g.air.x {
+            continue;
+        }
+        let own = fract(k * 57.0);
+        let half_wide = cell * mix(0.22, 0.38, own);
+        let at = vec2f((fract(u) - 0.5) * cell, flat_sky.y - mix(0.10, 0.21, row) - 0.09 * fract(k * 91.0) * (1.0 + row)) / half_wide;
+        if abs(at.x) > 1.2 || at.y < -0.2 || at.y > 1.1 {
+            continue;
+        }
+        // Slightly uneven rim
+        let h = heap(at + (vec2f(noise(at * 3.1 + k * 99.0), noise(at * 3.1 + k * 55.0)) - 0.5) * 0.14, own, light);
+        let body = smoothstep(0.0, 0.07, h.x);
+        var tone = mix(cool, warm, smoothstep(-0.35, 0.65, h.y) * smoothstep(-0.05, 0.42, at.y));
+        tone += g.sun_color.rgb * pow(near_sun, 10.0) * (1.0 - smoothstep(0.0, 0.2, h.x)) * 0.5 * (1.0 - night);
+        if g.storm.y > 0.0 {
+            let off = side - g.storm.x;
+            tone += vec3f(0.30, 0.33, 0.75) * exp(-off * off * 9.0) * g.storm.y * 0.16;
+        }
+        tone = mix(tone, sky_base(d), mix(0.40, 0.12, row));
+        c = mix(c, tone, body * 0.94 * smoothstep(0.1, 0.3, -d.z));
+    }
+    // Dust hangs in bands over the desert
+    if g.air.z > 0.0 {
+        let band = noise(vec2f(side * 2.2 + g.eye.w * 0.01, d.y * 16.0)) * 0.6 + noise(vec2f(side * 5.0, d.y * 38.0)) * 0.4;
+        c = mix(c, g.sky_low.rgb * vec3f(1.06, 0.90, 0.72), g.air.z * exp(-d.y * 6.5) * (0.35 + 0.65 * band) * 0.8);
+    }
+    return c;
 }
 
 @fragment
@@ -462,13 +590,8 @@ fn fs_sky(i: Full) -> @location(0) vec4f {
     }
     let sun = dot(d, g.sun.xyz);
     c += g.sun_color.rgb * smoothstep(0.9990, 0.9994, sun) * 6.0 * (1.0 - night * 0.8);
-    if d.y > 0.015 {
-        let q = d.xz / (d.y + 0.10) * 1.1 + vec2f(g.eye.w * 0.004, -g.eye.z * 0.00004);
-        let f = fbm(q);
-        let body = smoothstep(0.54, 0.60, f);
-        let top = smoothstep(0.60, 0.70, fbm(q - g.sun.xz * 0.10) + 0.02);
-        let white = mix(mix(vec3f(1.0), g.sun_color.rgb, 0.45) * 1.1, mix(g.sky_low.rgb, vec3f(0.8, 0.86, 0.95), 0.35), top * 0.6) * mix(1.0, 0.30, night);
-        c = mix(c, white, body * smoothstep(0.015, 0.16, d.y) * mix(0.85, 0.35, night));
+    if d.y > 0.0 {
+        c = clouds(c, d, night);
     }
     if g.storm.y > 0.0 {
         c += lightning(atan2(d.x, -d.z) - g.storm.x, d.y);
@@ -482,6 +605,8 @@ struct Puff {
     @location(0) uv: vec2f,
     @location(1) color: vec4f,
     @location(2) @interpolate(flat) kind: vec2f,
+    // Height above the middle, however the puff is turned
+    @location(3) up: f32,
 }
 
 @vertex
@@ -494,7 +619,7 @@ fn vs_puff(@builtin(vertex_index) k: u32, @location(0) at: vec4f, @location(1) c
     let p = at.xyz + g.right.xyz * r.x + g.up.xyz * r.y;
     // Smoke right in front of the camera must not hide everything
     let near = smoothstep(at.w * 0.8, at.w * 2.5 + 4.0, distance(at.xyz, g.eye.xyz));
-    return Puff(g.view_proj * vec4f(p, 1.0), c, vec4f(color.rgb, color.a * near), kind.xz);
+    return Puff(g.view_proj * vec4f(p, 1.0), c, vec4f(color.rgb, color.a * near), kind.xz, r.y / at.w);
 }
 
 // Light adds up, smoke covers: colour times alpha, and alpha apart
@@ -509,9 +634,14 @@ fn fs_puff(i: Puff) -> @location(0) vec4f {
         return vec4f(i.color.rgb * a, 0.0);
     }
     if i.kind.x < 1.5 {
-        let edge = noise(i.uv * 2.6 + i.kind.y * 50.0) * 0.45;
-        let a = smoothstep(0.0, 0.10, 1.0 - r - edge) * i.color.a;
-        let light = 0.72 + 0.42 * smoothstep(0.0, 0.3, i.uv.y + i.uv.x * 0.4 + edge - 0.2);
+        // Round heaps, softer to the rim; two sizes turned against each other
+        let q = i.uv + i.kind.y * 50.0;
+        let lumps = noise(vec2f(q.x * 0.8 + q.y * 0.6, q.y * 0.8 - q.x * 0.6) * 2.3) * 0.65 + noise(vec2f(q.x * 0.5 - q.y * 0.87, q.y * 0.5 + q.x * 0.87) * 5.1) * 0.35;
+        let deep = 1.0 - r - lumps * 0.42;
+        let a = smoothstep(0.0, 0.34, deep) * i.color.a;
+        // Hot things are brightest inside, smoke is lit from above
+        let hot = smoothstep(0.8, 1.6, i.color.r);
+        let light = mix(0.70 + 0.45 * smoothstep(-0.5, 0.7, i.up + (lumps - 0.5) * 1.2), 0.55 + 1.5 * smoothstep(0.0, 0.6, deep), hot);
         return vec4f(i.color.rgb * light * a, a);
     }
     let a = smoothstep(0.72, 0.92, r) * smoothstep(1.0, 0.95, r) * i.color.a;

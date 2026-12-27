@@ -29,6 +29,8 @@ pub struct Look {
     pub neon: bool,
     /// Lightning far behind the mountains.
     pub storm: bool,
+    /// The sky, 0 to 1: how many clouds, thin veil high above, dust along the horizon. The last is free.
+    pub air: [f32; 4],
 }
 
 pub struct Level {
@@ -64,7 +66,7 @@ pub struct Level {
     /// The pulse goes off by itself when a missile is close.
     pub auto_pulse: bool,
     pub desert: bool,
-    /// Lava comes down the canyon walls.
+    /// Lava comes down the canyon walls instead of water.
     pub lava: bool,
 }
 
@@ -83,8 +85,8 @@ pub fn levels() -> &'static [Level; 4] {
                     sun: vec3(-0.55, 0.75, 0.25).normalize(),
                     sun_color: 0xfff0cf,
                     sun_power: 2.2,
-                    sky_top: 0x2f86e0,
-                    sky_low: 0xc4e6f7,
+                    sky_top: 0x1f78e4,
+                    sky_low: 0xbfe6fa,
                     ambient: 0.62,
                     grass: [0x58a83c, 0x7dbb48],
                     rock: [0x9a8a78, 0xb5a48c],
@@ -98,6 +100,7 @@ pub fn levels() -> &'static [Level; 4] {
                     exposure: 0.55,
                     neon: false,
                     storm: false,
+                    air: [0.62, 0.5, 0.0, 0.0],
                 },
                 length: 12000.0,
                 launchers: [1, 0, 1],
@@ -125,8 +128,8 @@ pub fn levels() -> &'static [Level; 4] {
                     sun: vec3(0.6, 0.42, -0.62).normalize(),
                     sun_color: 0xffb570,
                     sun_power: 2.6,
-                    sky_top: 0x4a4fae,
-                    sky_low: 0xffb48a,
+                    sky_top: 0x4440b0,
+                    sky_low: 0xffa066,
                     ambient: 0.58,
                     grass: [0x79a845, 0xb3b54a],
                     rock: [0x9c6a5c, 0xc08a68],
@@ -140,6 +143,7 @@ pub fn levels() -> &'static [Level; 4] {
                     exposure: 0.55,
                     neon: false,
                     storm: false,
+                    air: [0.58, 1.0, 0.0, 0.0],
                 },
                 length: 14000.0,
                 launchers: [2, 0, 1],
@@ -167,8 +171,8 @@ pub fn levels() -> &'static [Level; 4] {
                     sun: vec3(-0.62, 0.66, -0.2).normalize(),
                     sun_color: 0xffe2b0,
                     sun_power: 1.95,
-                    sky_top: 0x2a7fb8,
-                    sky_low: 0xf2cf9e,
+                    sky_top: 0x2a7fc8,
+                    sky_low: 0xe8dcc0,
                     ambient: 0.46,
                     grass: [0xd98d4e, 0xe5a45f],
                     rock: [0xb4472c, 0xdf7f45],
@@ -182,6 +186,7 @@ pub fn levels() -> &'static [Level; 4] {
                     exposure: 0.55,
                     neon: false,
                     storm: false,
+                    air: [0.30, 0.7, 1.0, 0.0],
                 },
                 length: 16000.0,
                 launchers: [2, 1, 2],
@@ -209,7 +214,7 @@ pub fn levels() -> &'static [Level; 4] {
                     sun: vec3(0.45, 0.62, -0.5).normalize(),
                     sun_color: 0xa9c4ff,
                     sun_power: 1.9,
-                    sky_top: 0x0d1140,
+                    sky_top: 0x0a0e3c,
                     sky_low: 0x7a4fb0,
                     ambient: 1.35,
                     grass: [0x4a7fa0, 0x7fb0c8],
@@ -224,6 +229,7 @@ pub fn levels() -> &'static [Level; 4] {
                     exposure: 0.76,
                     neon: true,
                     storm: true,
+                    air: [0.50, 0.0, 0.0, 0.0],
                 },
                 length: 18000.0,
                 launchers: [2, 2, 2],
