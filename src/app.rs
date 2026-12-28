@@ -130,6 +130,11 @@ pub fn ui_frame(ctx: &egui::Context, out: egui::FullOutput) -> UiFrame {
     UiFrame { jobs: ctx.tessellate(out.shapes, out.pixels_per_point), textures: out.textures_delta, scale: out.pixels_per_point }
 }
 
+/// Some players want it like in a plane: pull back, here the down key, to climb.
+fn up_or_down(climb: f32, invert: bool) -> f32 {
+    if invert { -climb } else { climb }
+}
+
 fn new_seed() -> u64 {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64);
     crate::util::Rng::new(now).next() % 1_000_000
@@ -310,7 +315,7 @@ impl App {
         let climb = down(&[ArrowUp, KeyW]) - down(&[ArrowDown, KeyS]);
         let input = Input {
             turn: down(&[ArrowRight, KeyD]) - down(&[ArrowLeft, KeyA]),
-            climb: if self.saved.invert { -climb } else { climb },
+            climb: up_or_down(climb, self.saved.invert),
             speed: down(&[ShiftLeft, ShiftRight]) - down(&[KeyQ]),
             gun: self.keys.contains(&Space) || self.buttons.contains(&MouseButton::Left),
             missile: self.fire_missile,
@@ -591,6 +596,11 @@ mod tests {
             let after = a.game.as_ref().unwrap().distance();
             assert!(after > before && after < before + 20.0, "goes on from the same place");
         }
+    }
+
+    #[test]
+    fn up_and_down_can_be_swapped() {
+        assert_eq!((up_or_down(1.0, false), up_or_down(1.0, true), up_or_down(-1.0, true)), (1.0, -1.0, 1.0));
     }
 
     #[test]

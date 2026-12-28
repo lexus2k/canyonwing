@@ -167,7 +167,7 @@ fn button(ui: &egui::Ui, nav: &mut Nav, r: Rect, label: &str, action: Action, ma
 
 /// A row of buttons in the middle.
 fn row(ui: &egui::Ui, nav: &mut Nav, y: f32, list: &[(&str, Action, bool)]) {
-    let (w, gap) = (176.0, 14.0);
+    let (w, gap) = (190.0, 14.0);
     let x = ui.max_rect().center().x - (list.len() as f32 * (w + gap) - gap) / 2.0;
     for (i, (label, action, main)) in list.iter().enumerate() {
         button(ui, nav, Rect::from_min_size(pos2(x + i as f32 * (w + gap), y), vec2(w, 44.0)), label, *action, *main);
@@ -224,7 +224,7 @@ impl Ui {
 
     fn options(&self, ui: &egui::Ui, nav: &mut Nav, y: f32, v: &View, quit: bool) {
         let q = format!("Quality: {:?}  (F3)", v.quality);
-        let i = format!("Up key: {}  (I)", if v.invert { "dive" } else { "climb" });
+        let i = format!("Up/down: {}  (I)", if v.invert { "inverted" } else { "normal" });
         let s = format!("Sound: {}  (M)", if v.muted { "off" } else { "on" });
         let mut list = vec![(q.as_str(), Action::Quality, false), (i.as_str(), Action::Invert, false), (s.as_str(), Action::Mute, false)];
         if quit {
