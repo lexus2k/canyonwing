@@ -37,6 +37,23 @@ make dist-windows  # one canyonwing.exe in dist/, needs nothing else
 | Arrows, then Enter or Space | select and choose in every menu |
 | F3, M, F11 | quality, sound, full screen |
 
+## Building
+
+You need **Rust 1.95 or newer**. The one in your Linux distribution is often too old; get the
+current one from [rustup.rs](https://rustup.rs). `cargo --version` shows what you have.
+
+On Linux the sound also needs the ALSA development files:
+
+```bash
+sudo dnf install gcc make pkgconf-pkg-config alsa-lib-devel              # Fedora
+sudo apt install build-essential pkg-config libasound2-dev               # Debian, Ubuntu
+sudo pacman -S --needed base-devel alsa-lib                              # Arch
+sudo zypper install gcc make pkg-config alsa-devel                       # openSUSE
+```
+
+Without them the build stops with `failed to run custom build command for alsa-sys`.
+Then `make run` builds and starts the game.
+
 ## Rules
 
 - Left and right turn the fighter. When you release the keys it levels out and keeps its

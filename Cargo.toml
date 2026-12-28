@@ -2,6 +2,7 @@
 name = "canyonwing"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.95"
 description = "Arcade space-fighter flight game through generated canyons"
 license = "MIT"
 repository = "https://github.com/lexus2k/canyonwing"
