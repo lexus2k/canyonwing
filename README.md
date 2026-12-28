@@ -8,11 +8,11 @@ end of the level. The look is a colourful 3D cartoon with real shadows.
 
 | Emerald Valley | Sunset Archipelago |
 | --- | --- |
-| ![City with a river in Emerald Valley](docs/emerald-valley.jpg) | ![Battleship over the sea in Sunset Archipelago](docs/sunset-archipelago.jpg) |
+| ![Waterfall in a canyon of Emerald Valley](docs/emerald-valley.jpg) | ![Waterfall and a city behind the canyon in Sunset Archipelago](docs/sunset-archipelago.jpg) |
 
 | Red Canyon | Neon Frost |
 | --- | --- |
-| ![Lava comes down a wall of the Red Canyon](docs/red-canyon.jpg) | ![Lightning over a neon city in Neon Frost](docs/neon-frost.jpg) |
+| ![Lava comes down a wall of the Red Canyon](docs/red-canyon.jpg) | ![Lightning lights up a neon city in Neon Frost](docs/neon-frost.jpg) |
 
 ## Play
 
