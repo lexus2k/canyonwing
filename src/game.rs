@@ -1113,7 +1113,7 @@ impl Game {
             if m.smoke <= 0.0 {
                 m.smoke = 0.008;
                 let back = m.pos - m.vel.normalize() * 2.4;
-                self.puff_smoke(back, Vec3::ZERO, 1.2, 0.7, 0.75);
+                self.puff_smoke(back, Vec3::ZERO, 0.65, 0.42, 0.75);
                 self.particles.push(Particle { pos: back, vel: m.vel * 0.8, life: 0.12, span: 0.12, size: (1.8, 0.4), color: Vec4::new(1.0, 0.6, 0.2, 1.0), kind: 0.0, turn: 0.0, drag: 0.0, fall: 0.0 });
             }
             let near = self.enemies.iter().any(|(_, e)| e.touched(from, m.pos, 3.0));
