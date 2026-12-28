@@ -26,7 +26,7 @@ macro_rules! models {
 }
 models!(
     Tree, TreeFar, Pine, PineFar, Palm, Cactus, Crystal, Rock, Tower, Needle, Twist, Saucer, Pyramid, Dome, Fighter, Flame, Raider, Drone, Turret, Mine, Missile,
-    Bolt, Ring, Gate, Shard, Cross, Rocket, Launcher, Battleship, Beam, Steps, StepsFar, Twin, TwinFar, Drum, DrumFar, Cluster, ClusterFar, Crown, House, HouseFar, Arch, Boat, Bird
+    Bolt, Ring, Gate, Shard, Cross, Rocket, Launcher, Battleship, Beam, Steps, StepsFar, Twin, TwinFar, Drum, DrumFar, Cluster, ClusterFar, Crown, House, HouseFar, Arch, Boat, Bird, RockArch, Span
 );
 
 #[derive(Clone, Copy)]
@@ -335,6 +335,61 @@ pub fn build(model: Model) -> Vec<Vertex> {
                 b.cuboid(vec3(d * 4.4, 3.0, 0.0), vec3(0.6, 5.2, 2.3));
                 b.cuboid(vec3(d * 3.3, 6.9, 0.0), vec3(0.6, 1.2, 2.3));
                 b.cuboid(vec3(d * 2.2, 7.6, 0.0), vec3(0.6, 0.5, 2.3));
+            }
+        }
+        // A natural arch over the whole route; the opening is the one of `ROCK` in map.rs
+        Model::RockArch => {
+            let r = &crate::map::ROCK;
+            let shake = |i: usize, j: usize| ((i * 37 + j * 101) as f32 * 0.618).fract();
+            // One leg up, over the top and down the other
+            const N: usize = 30;
+            const M: usize = 11;
+            let ring = |i: usize| -> Vec<Vec3> {
+                let a = i as f32 / N as f32 * PI;
+                let (c, h) = (a.cos(), a.sin());
+                let (side, low) = (c.signum() * c.abs().sqrt(), if i == 0 || i == N { -22.0 } else { 0.0 });
+                let inner = vec3(r.half * side, r.top * h + low, 0.0);
+                let outer = vec3(r.wide * side, r.high * h + low, 0.0);
+                // Thick and thin places, a hump on one shoulder and wide feet
+                let bulk = 1.0 + 0.20 * (a * 5.0 + 0.8).sin().max(-0.4) + 0.42 * (-(a - 2.05).powi(2) * 9.0).exp() + 0.9 * (1.0 - h).powi(3) + 0.16 * (shake(i, 1) - 0.4);
+                (0..M)
+                    .map(|j| {
+                        let b = j as f32 / M as f32 * 2.0 * PI;
+                        // Rough outside, but nothing reaches into the opening
+                        let out = b.cos() * 0.5 + 0.5;
+                        let out = if out > 0.2 { out * bulk * (0.90 + 0.22 * shake(i, j + 2)) } else { out };
+                        let deep = r.deep * (0.85 + 0.35 * (bulk - 1.0)) * (0.80 + 0.40 * shake(i + 5, j + 3));
+                        inner.lerp(outer, out) + Vec3::Z * b.sin() * deep
+                    })
+                    .collect()
+            };
+            for i in 0..N {
+                // Layers of rock at the same heights on both legs, like the walls
+                let y = r.high * ((i as f32 + 0.5) / N as f32 * PI).sin();
+                b.p = paint(if (y / 8.0 + 0.6 * (y / 23.0).sin()).sin() > 0.1 { 0xd6cac0 } else { 0xffffff }).tinted();
+                b.loft(&[ring(i), ring(i + 1)], false, false);
+            }
+        }
+        // One arch of a high stone bridge, with half a pier at both ends
+        Model::Span => {
+            let r = &crate::map::BRIDGE;
+            b.p = paint(0xffffff).tinted();
+            let deck = r.high - 6.0;
+            let cut = |x: f32| vec![vec3(x, r.open(x), -r.deep), vec3(x, deck, -r.deep), vec3(x, deck, r.deep), vec3(x, r.open(x), r.deep)];
+            let cuts: Vec<Vec<Vec3>> = (0..=14).map(|i| cut(-(i as f32 / 14.0 * PI).cos() * r.half * 0.999)).collect();
+            b.loft(&cuts, false, false);
+            b.both(|b| {
+                b.cuboid(vec3((r.half + r.wide) / 2.0, (deck - 30.0) / 2.0, 0.0), vec3((r.wide - r.half) / 2.0, (deck + 30.0) / 2.0, r.deep));
+            });
+            b.p = paint(0xd4ccc4).tinted();
+            b.both(|b| {
+                // Buttresses, and a band where the arch begins
+                b.cuboid(vec3(r.wide - 1.6, 10.0, 0.0), vec3(1.6, 40.0, r.deep + 2.4));
+                b.cuboid(vec3((r.half + r.wide) / 2.0, r.spring, 0.0), vec3((r.wide - r.half) / 2.0, 1.2, r.deep + 0.9));
+            });
+            b.cuboid(vec3(0.0, deck + 1.0, 0.0), vec3(r.wide, 1.0, r.deep + 1.4));
+            for d in [-1.0, 1.0] {
+                b.cuboid(vec3(0.0, deck + 3.6, d * (r.deep + 0.8)), vec3(r.wide, 1.6, 0.5));
             }
         }
         Model::Boat => {

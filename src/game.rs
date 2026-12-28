@@ -31,6 +31,7 @@ const HUNT_SPEED: (f32, f32) = (80.0, 34.0);
 const LOCK_RANGE: f32 = 900.0;
 /// Pauses after a crash before the next fighter starts.
 const WRECK_TIME: f32 = 2.6;
+const ARCH_POINTS: u32 = 300;
 
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Input {
@@ -286,6 +287,8 @@ pub struct Game {
     glares: Vec<Glare>,
     /// When each flock was startled.
     startled: Vec<f32>,
+    /// Which arches already gave points.
+    passed: Vec<bool>,
     gifts: Vec<(Gift, Vec3, bool)>,
     next_foe: usize,
     next_ship: usize,
@@ -346,6 +349,7 @@ impl Game {
             spray: 0.0,
             glares: vec![],
             startled: vec![f32::MAX; map.flocks.len()],
+            passed: vec![false; map.portals.len()],
             gifts,
             next_foe: 0,
             next_ship: 0,
@@ -494,7 +498,9 @@ impl Game {
     }
 
     fn fly(&mut self, dt: f32, input: Input) {
+        let before = self.player.pos;
         self.steer(dt, input);
+        self.pass_arches(before);
         let turn = self.attitude();
         let p = &mut self.player;
         p.safe -= dt;
@@ -604,6 +610,24 @@ impl Game {
             self.sounds.push(Sfx::Win);
             self.message = ("LEVEL COMPLETE".into(), 5.0);
             self.white = 0.7;
+        }
+    }
+
+    /// Points for every arch and bridge, once.
+    fn pass_arches(&mut self, before: Vec3) {
+        let now = self.player.pos;
+        let near = self.map.portals.partition_point(|a| a.pos.z > now.z + 150.0);
+        let through = self.map.portals[near..]
+            .iter()
+            .take_while(|a| a.pos.z > now.z - 150.0)
+            .position(|a| a.local(before).z > 0.0 && a.local(now).z <= 0.0 && a.inside(now));
+        let Some(i) = through.map(|i| i + near).filter(|&i| !self.passed[i]) else { return };
+        self.passed[i] = true;
+        self.score += ARCH_POINTS;
+        self.sounds.push(Sfx::Gift);
+        if !self.peaceful {
+            let what = if self.map.portals[i].shape.spring > 0.0 { "UNDER THE BRIDGE" } else { "THROUGH THE ARCH" };
+            self.message = (format!("{what}  +{ARCH_POINTS}"), 1.4);
         }
     }
 
@@ -1718,6 +1742,20 @@ mod tests {
     }
 
     #[test]
+    fn an_arch_gives_points_once() {
+        let mut g = game(0, 1);
+        let i = (0..g.map.portals.len()).find(|&i| (g.map.way(-g.map.portals[i].pos.z).x - g.map.portals[i].pos.x).abs() < 1.0).unwrap();
+        let a = g.map.portals[i];
+        let ahead = Quat::from_rotation_y(a.turn) * Vec3::NEG_Z;
+        for (high, points) in [(170.0, 0), (60.0, ARCH_POINTS), (60.0, ARCH_POINTS)] {
+            let mid = a.pos + Vec3::Y * high;
+            g.player.pos = mid + ahead * 1.0;
+            g.pass_arches(mid - ahead * 1.0);
+            assert_eq!(g.score, points, "at {high} m");
+        }
+    }
+
+    #[test]
     fn shot_down_enemies_fall_to_the_ground() {
         let mut g = game(0, 5);
         put(&mut g, Foe::Drone, vec3(0.0, 0.0, -150.0));
@@ -1830,6 +1868,10 @@ mod tests {
     #[test]
     fn a_battleship_takes_many_hits_and_is_solid() {
         let mut g = game(0, 1);
+        // No arch in the line of fire
+        let mut empty = Map::build(0, 1, &AtomicU32::new(0));
+        empty.objects.iter_mut().for_each(|o| o.clear());
+        g.map = Arc::new(empty);
         g.jump(300.0);
         put(&mut g, Foe::Battleship, vec3(0.0, 0.0, -700.0));
         g.enemies[0].1.hp = 40.0;

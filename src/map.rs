@@ -6,7 +6,7 @@
 use crate::level::{NEON, CEILING, Level, hex, levels};
 use crate::mesh::Model;
 use crate::util::{Noise, Rng, lerp, smoothstep};
-use glam::{Vec3, vec3};
+use glam::{Quat, Vec3, vec3};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Distance between rows of ground points.
@@ -61,6 +61,66 @@ pub enum Solid {
     /// Half width and height.
     Box(f32, f32),
     Round(f32, f32),
+    /// An arch to fly through, and its size.
+    Portal(&'static Opening, f32),
+}
+
+/// The shape of an arch: `half` the width and the height `top` of the opening, which narrows above
+/// `spring`; then half the width, the height and half the depth of the whole.
+#[derive(Debug)]
+pub struct Opening {
+    pub half: f32,
+    pub spring: f32,
+    pub top: f32,
+    round: f32,
+    pub wide: f32,
+    pub high: f32,
+    pub deep: f32,
+}
+
+pub const ROCK: Opening = Opening { half: 33.0, spring: 0.0, top: 102.0, round: 4.0, wide: 53.0, high: 132.0, deep: 13.0 };
+pub const BRIDGE: Opening = Opening { half: 31.0, spring: 66.0, top: 96.0, round: 2.0, wide: 35.0, high: 108.0, deep: 6.0 };
+
+impl Opening {
+    /// Height of the opening at some place.
+    pub fn open(&self, x: f32) -> f32 {
+        let t = (x / self.half).abs().min(1.0);
+        self.spring + (self.top - self.spring) * (1.0 - t.powf(self.round)).sqrt()
+    }
+
+    /// Whether a ball touches the stone; `p` is measured from the foot in the middle.
+    fn hits(&self, p: Vec3, r: f32) -> bool {
+        let x = p.x.abs();
+        if x > self.wide + r || p.z.abs() > self.deep + r || p.y > self.high + r {
+            return false;
+        }
+        // Rock is round outside as well
+        if self.spring == 0.0 && p.y > r + self.high * (1.0 - ((x - r).max(0.0) / self.wide).powf(self.round)).max(0.0).sqrt() {
+            return false;
+        }
+        x + r > self.half || p.y + r > self.open(x + r)
+    }
+}
+
+/// An opening that counts when the fighter passes it.
+#[derive(Clone, Copy, Debug)]
+pub struct Portal {
+    pub pos: Vec3,
+    pub turn: f32,
+    pub shape: &'static Opening,
+    pub size: f32,
+}
+
+impl Portal {
+    /// A place as seen from the arch, in the measure of its shape: across, up, towards the start.
+    pub fn local(&self, p: Vec3) -> Vec3 {
+        Quat::from_rotation_y(-self.turn) * (p - self.pos) / self.size
+    }
+
+    pub fn inside(&self, p: Vec3) -> bool {
+        let p = self.local(p);
+        p.x.abs() < self.shape.half && p.y < self.shape.open(p.x)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -149,6 +209,8 @@ pub struct Map {
     pub gifts: Vec<(Gift, Vec3)>,
     pub lamps: Vec<Lamp>,
     pub falls: Vec<Fall>,
+    /// Arches to fly through, sorted.
+    pub portals: Vec<Portal>,
     /// Where birds sit, sorted.
     pub flocks: Vec<Vec3>,
     /// Bird's eye picture: one column per row of ground, `PICTURE` pixels high.
@@ -258,7 +320,7 @@ impl Map {
             }
         });
 
-        let mut m = Map { level, seed, length: l.length, xs, rows, heights, extra, ways, zones, objects: vec![], foes: vec![], ships: vec![], gifts: vec![], lamps: vec![], falls: vec![], flocks: vec![], picture: vec![] };
+        let mut m = Map { level, seed, length: l.length, xs, rows, heights, extra, ways, zones, objects: vec![], foes: vec![], ships: vec![], gifts: vec![], lamps: vec![], falls: vec![], portals: vec![], flocks: vec![], picture: vec![] };
         m.pour(l);
         m.shade();
         progress.store(75, Ordering::Relaxed);
@@ -270,6 +332,7 @@ impl Map {
         progress.store(88, Ordering::Relaxed);
         m.place_foes(l, &mut rng);
         m.light_cities();
+        m.raise_arches(l);
         m.paint(l);
         progress.store(100, Ordering::Relaxed);
         m
@@ -312,6 +375,7 @@ impl Map {
             match o.solid {
                 Solid::Box(w, h) => d.x.abs() < w + r && d.z.abs() < w + r && d.y < h + r,
                 Solid::Round(w, h) => d.x * d.x + d.z * d.z < (w + r) * (w + r) && d.y < h + r,
+                Solid::Portal(shape, size) => d.x.abs() < 90.0 && shape.hits(Quat::from_rotation_y(-o.turn) * d / size, r / size),
             }
         })
     }
@@ -615,6 +679,73 @@ impl Map {
         }
     }
 
+    /// Natural arches and high bridges across the way. Placed last, where nothing else stands.
+    fn raise_arches(&mut self, l: &Level) {
+        let mut rng = Rng::new(self.seed.wrapping_mul(733) ^ 0xa2c4);
+        let rock = hex(l.look.rock[1]);
+        // Narrower in the harder levels
+        let size = [1.10, 1.03, 0.98, 0.94][self.level];
+        let mut from = 500.0;
+        while from < self.length - 700.0 {
+            let mut next = from + 200.0;
+            for _ in 0..16 {
+                let s = from + rng.range(0.0, 420.0);
+                let kind = self.zones[self.zones.partition_point(|z| z.0 <= s).max(1) - 1].1;
+                let bridge = kind != Zone::Sea && rng.chance(0.55);
+                if kind == Zone::City || !self.free_for_arch(s, l) {
+                    continue;
+                }
+                let w = self.way(s);
+                let turn = -((self.way(s + 40.0).x - self.way(s - 40.0).x) / 80.0).atan();
+                let spots = if bridge { self.spans(vec3(w.x, 0.0, -s), turn) } else { Some(vec![vec3(w.x, 0.0, -s)]) };
+                let Some(spots) = spots else { continue };
+                let (model, shape, size) = if bridge { (Model::Span, &BRIDGE, 1.0) } else { (Model::RockArch, &ROCK, size) };
+                // The ground must leave the opening free
+                let across = Quat::from_rotation_y(turn) * Vec3::X * shape.half * size * 0.85;
+                if [-1.0, -0.5, 0.0, 0.5, 1.0].iter().any(|&k| self.height(w.x + across.x * k, s - across.z * k) > 34.0) {
+                    continue;
+                }
+                // Rock arches are not even: half of them show their other side
+                let seen = turn + if !bridge && rng.chance(0.5) { std::f32::consts::PI } else { 0.0 };
+                for pos in spots {
+                    self.portals.push(Portal { pos, turn, shape, size });
+                    self.put(Object { model, pos, scale: Vec3::splat(size), turn: seen, tint: rock * if bridge { 1.12 } else { 0.95 }, solid: Solid::Portal(shape, size) });
+                }
+                next = s + rng.range(800.0, 1300.0);
+                break;
+            }
+            from = next;
+        }
+        self.portals.sort_by(|a, b| b.pos.z.total_cmp(&a.pos.z));
+    }
+
+    fn free_for_arch(&self, s: f32, l: &Level) -> bool {
+        let far = |z: f32, d: f32| (-z - s).abs() > d;
+        let x = |d: f32| self.way(s + d).x;
+        // Where the way is nearly straight, away from cities, ships, falls, enemies and gifts
+        (x(70.0) - 2.0 * x(0.0) + x(-70.0)).abs() < 9.0
+            && [-160.0, 160.0].iter().all(|d| self.zones[self.zones.partition_point(|z| z.0 <= s + d).max(1) - 1].1 != Zone::City)
+            && self.ships.iter().all(|p| far(p.0.z, SHIP.z + 130.0))
+            && self.falls.iter().all(|f| (f.s - s).abs() > 85.0)
+            && self.foes.iter().all(|f| far(f.1.z, if l.gap < 300.0 { 32.0 } else { 45.0 }))
+            && self.gifts.iter().all(|g| far(g.1.z, 34.0))
+            && self.objects.iter().flatten().all(|o| !matches!(o.model, Model::House | Model::Arch | Model::Boat) || far(o.pos.z, 45.0) || (o.pos.x - x(0.0)).abs() > 420.0)
+    }
+
+    /// Arch beside arch until both ends of the bridge rest on high ground.
+    fn spans(&self, mid: Vec3, turn: f32) -> Option<Vec<Vec3>> {
+        let step = Quat::from_rotation_y(turn) * Vec3::X * BRIDGE.wide * 2.0;
+        let mut all = vec![mid];
+        for side in [-1.0, 1.0] {
+            let end = (0..6).find(|&i| {
+                let at = mid + step * side * (i as f32 + 0.5);
+                self.height(at.x, -at.z) > BRIDGE.high - 4.0
+            })?;
+            all.extend((1..=end).map(|i| mid + step * side * i as f32));
+        }
+        Some(all)
+    }
+
     fn build_cities(&mut self, l: &Level, mixes: &[[f32; 6]], rng: &mut Rng) {
         let accents = if l.desert { [0xffb060, 0x60ffe0, 0xff6040] } else { [0x40e0ff, 0xff50c0, 0xffd060] }.map(hex);
         // More kinds of houses, with their own random numbers
@@ -699,7 +830,7 @@ impl Map {
         let neon = levels()[self.level].look.neon;
         let mut lamps = vec![];
         for o in self.objects.iter().flatten() {
-            let (Solid::Box(wide, high) | Solid::Round(wide, high)) = o.solid;
+            let (Solid::Box(wide, high) | Solid::Round(wide, high)) = o.solid else { continue };
             if !matches!(o.model, Model::Tower | Model::Saucer | Model::Twist | Model::Dome | Model::Pyramid | Model::Steps | Model::Twin | Model::Drum | Model::Cluster | Model::Crown) {
                 continue;
             }
@@ -863,6 +994,17 @@ impl Map {
                 let c = base * light;
                 let b = |v: f32| (v.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0) as u8;
                 self.picture[y * self.rows + row] = [b(c.x), b(c.y), b(c.z), 255];
+            }
+        }
+        // Arches as a line across the way
+        for a in &self.portals {
+            for k in -40i32..=40 {
+                let at = a.pos + Quat::from_rotation_y(a.turn) * Vec3::X * (k as f32 / 40.0 * a.shape.wide * a.size);
+                let col = ((-at.z - START) / ROW) as usize;
+                let row = ((at.x / PICTURE_SIDE + 1.0) / 2.0 * PICTURE as f32) as usize;
+                if col < self.rows && row < PICTURE {
+                    self.picture[row * self.rows + col] = [255, 214, 110, 255];
+                }
             }
         }
         for o in self.objects.iter().flatten() {
@@ -1125,6 +1267,37 @@ mod tests {
             let up = m.lamps.iter().filter(|l| l.dir.y > 0.0).count();
             assert!(up > 1 && m.lamps.len() - up > 20, "level {level}: {up} up, {} in all", m.lamps.len());
             assert!(m.lamps.windows(2).all(|w| w[0].pos.z >= w[1].pos.z));
+        }
+    }
+
+    #[test]
+    fn arches_stand_free_and_can_be_flown_through() {
+        for level in 0..4 {
+            let (mut rocks, mut bridges) = (0, 0);
+            for seed in 0..6 {
+                let m = map(level, seed);
+                for a in &m.portals {
+                    let s = -a.pos.z;
+                    if (m.way(s).x - a.pos.x).abs() > 1.0 {
+                        continue; // Another arch of the same bridge
+                    }
+                    if a.shape.spring > 0.0 { bridges += 1 } else { rocks += 1 }
+                    for (dx, y) in [(0.0, 45.0), (0.0, 80.0), (-15.0, 60.0), (15.0, 60.0)] {
+                        for dz in -4..=4 {
+                            let p = a.pos + Quat::from_rotation_y(a.turn) * vec3(dx, y, dz as f32 * 5.0);
+                            assert!(!m.hits_object(p, 5.0), "level {level} seed {seed}: arch at {s} is blocked at {dx} {y}");
+                            assert!(a.inside(p));
+                        }
+                    }
+                    let side = Quat::from_rotation_y(a.turn) * vec3(a.shape.half * a.size + 3.0, 50.0, 0.0);
+                    assert!(m.hits_object(a.pos + side, 0.5) && !a.inside(a.pos + side), "the sides are of stone");
+                    assert!(m.hits_object(a.pos + Vec3::Y * (a.shape.top * a.size + 5.0), 0.5), "and so is the top");
+                    assert!(!m.hits_object(a.pos + Vec3::Y * 150.0, 2.0), "free above");
+                    assert!(m.foes.iter().all(|f| !m.hits_object(f.1 + Vec3::Y * 5.0, 1.0) || (f.1.z - a.pos.z).abs() > 30.0), "no enemy in the stone");
+                }
+            }
+            println!("level {level}, six maps: {rocks} rock arches, {bridges} high bridges");
+            assert!(rocks >= 12 && bridges >= 6);
         }
     }
 

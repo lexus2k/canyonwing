@@ -108,6 +108,7 @@ fn screenshot(opts: &app::Options, shot: &Shot) -> Result<()> {
     let map = Arc::new(app::build_checked(level, opts.seed.unwrap_or(1), &AtomicU32::new(0)));
     log::info!("map built in {:.2} s: {:?}, falls at {:?}, battleships at {:?}", t.elapsed().as_secs_f32(), map.zones, map.falls.iter().map(|f| f.s as i32).collect::<Vec<_>>(), map.ships.iter().map(|s| -s.0.z as i32).collect::<Vec<_>>());
     log::info!("birds at {:?}", map.flocks.iter().map(|f| -f.z as i32).collect::<Vec<_>>());
+    log::info!("arches at {:?}", map.portals.iter().map(|a| (-a.pos.z as i32, if a.shape.spring > 0.0 { "bridge" } else { "rock" })).collect::<Vec<_>>());
     for m in [mesh::Model::House, mesh::Model::Arch, mesh::Model::Boat] {
         let mut at: Vec<i32> = map.objects.iter().flatten().filter(|o| o.model == m).map(|o| -o.pos.z as i32 / 100 * 100).collect();
         at.dedup();

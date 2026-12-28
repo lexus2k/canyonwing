@@ -27,7 +27,7 @@ make dist-windows  # one canyonwing.exe in dist/, needs nothing else
 
 | Key | What |
 | --- | --- |
-| Up, Down or W, S | climb, dive (I swaps them) |
+| Up, Down or W, S | climb, dive; to swap them choose "Up/down" in the menu or press I |
 | Left, Right or A, D | turn |
 | Space, left mouse button | gun |
 | X, F, right Ctrl, right mouse button | missile; follows the enemy marked LOCK |
@@ -61,6 +61,8 @@ Then `make run` builds and starts the game.
 - The fighter always flies forward. It cannot go higher than 240 m, and many mountains
   are taller, so the way leads through the canyons.
 - Ground, water, trees and buildings destroy the fighter. You have three.
+- Flying through a rock arch or under a high bridge gives 300 points, once for each. The
+  small map shows them as yellow lines.
 - Shots and collisions with enemies cost shield. It recovers after six quiet seconds.
 - Rings: green repairs the shield, blue gives missiles, gold gives points.
 - Enemies: drones, turrets, fighters and floating mines.
